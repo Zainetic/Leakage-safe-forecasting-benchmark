@@ -1,0 +1,53 @@
+{
+  "primary_rte_eco2mix": {
+    "download": {
+      "dataset_id": "eco2mix-national-cons-def",
+      "base_url": "https://opendata.reseaux-energies.fr/api/explore/v2.1/catalog/datasets/eco2mix-national-cons-def/exports/csv",
+      "request_url": "https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/eco2mix-national-cons-def/exports/csv?select=date_heure%2Cdate%2Cheure%2Cconsommation%2Cnature&where=date_heure+%3E%3D+%272024-01-01T00%3A00%3A00Z%27&order_by=date_heure+asc",
+      "query_params": {
+        "select": "date_heure,date,heure,consommation,nature",
+        "where": "date_heure >= '2024-01-01T00:00:00Z'",
+        "order_by": "date_heure asc"
+      },
+      "downloaded_at_utc": "2026-11-28T21:25:43.146449+00:00",
+      "http_status": 200,
+      "raw_file": "C:\\Users\\Neko\\Documents\\Zain\\Python Projects\\Leakage-safe forecasting benchmark\\data\\raw\\rte_eco2mix_cons_def.csv",
+      "raw_bytes": 6498291,
+      "raw_sha256": "a6c4c4d4bdee8089ff8c426f37e5e24cfc72d24dc16131dd77e1b4cbd6a7fe45"
+    },
+    "cleaning": {
+      "raw_rows": 93500,
+      "local_dst_duplicate_pairs": 0,
+      "utc_duplicate_timestamps_dropped": 12,
+      "null_subhourly_rows": 46751,
+      "leading_hours_trimmed": 0,
+      "trailing_hours_trimmed": 0,
+      "interior_hours_forward_filled": 2,
+      "forward_filled_timestamps_sample": [
+        "2024-10-27T00:00:00+00:00",
+        "2025-10-26T00:00:00+00:00"
+      ],
+      "imputation_method": "causal_forward_fill_only",
+      "clean_hours": 23374,
+      "start_utc": "2024-01-01T00:00:00+00:00",
+      "end_utc": "2026-08-31T21:00:00+00:00",
+      "min_mw": 30367.5,
+      "max_mw": 90233.5,
+      "mean_mw": 50455.613630529646,
+      "processed_file": "C:\\Users\\Neko\\Documents\\Zain\\Python Projects\\Leakage-safe forecasting benchmark\\data\\processed\\rte_france_hourly.parquet",
+      "processed_sha256": "4e83a829851e5239080dfdf417f18d3a1df3eb3b99b5dd480f540bb0ebfbf575"
+    }
+  },
+  "secondary_m4_hourly": {
+    "source": "datasetsforecast.m4.M4.load(group='Hourly')",
+    "seed": 42,
+    "total_available_series": 414,
+    "sampled_series": 100,
+    "total_rows": 91440,
+    "min_series_length": 748,
+    "max_series_length": 1008,
+    "processed_file": "C:\\Users\\Neko\\Documents\\Zain\\Python Projects\\Leakage-safe forecasting benchmark\\data\\processed\\m4_hourly_100.parquet",
+    "processed_sha256": "e0bb77ece0c6e27a6f263969deff81931ecceecec021badee2428f20eb552f5e",
+    "contamination_note": "M4 Hourly is a well-known public benchmark likely in foundation-model pretraining corpora; treat as sanity check only, not zero-shot."
+  }
+}
