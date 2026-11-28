@@ -60,7 +60,13 @@ def test_summarize_against_baseline_spread_and_sign() -> None:
     df = pd.DataFrame(
         [
             {"origin_id": 0, "model": "seasonal_naive_24", "mase": 1.0, "rmse": 10.0, "smape": 5.0},
-            {"origin_id": 1, "model": "seasonal_naive_24", "mase": 2.0, "rmse": 20.0, "smape": 10.0},
+            {
+                "origin_id": 1,
+                "model": "seasonal_naive_24",
+                "mase": 2.0,
+                "rmse": 20.0,
+                "smape": 10.0,
+            },
             {"origin_id": 0, "model": "better", "mase": 0.8, "rmse": 8.0, "smape": 4.0},
             {"origin_id": 1, "model": "better", "mase": 1.5, "rmse": 15.0, "smape": 7.5},
             {"origin_id": 0, "model": "worse", "mase": 1.2, "rmse": 12.0, "smape": 6.0},
@@ -80,7 +86,7 @@ def test_diebold_mariano_hln_behavior() -> None:
     """DM-HLN detects consistent superiority and reports non-significance on ties/noise."""
     rng = np.random.default_rng(7)
     base_loss = np.full(12, 2.0) + rng.normal(0.0, 0.05, size=12)
-    better_loss = base_loss - 0.5
+    better_loss = base_loss - 0.5 + rng.normal(0.0, 0.05, size=12)
     res_sig = diebold_mariano_hln(better_loss, base_loss, horizon=1)
     assert res_sig["dm_hln_stat"] < 0.0
     assert res_sig["p_value"] < 0.001
@@ -89,3 +95,7 @@ def test_diebold_mariano_hln_behavior() -> None:
     res_tie = diebold_mariano_hln(base_loss, base_loss, horizon=1)
     assert res_tie["p_value"] == pytest.approx(1.0)
     assert res_tie["significant_0_05"] is False
+
+    res_const = diebold_mariano_hln(base_loss - 0.5, base_loss, horizon=1)
+    assert res_const["p_value"] == 0.0
+    assert res_const["significant_0_05"] is True

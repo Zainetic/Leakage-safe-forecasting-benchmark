@@ -221,14 +221,25 @@ def diebold_mariano_hln(
             lrv += 2.0 * weight * gamma_k
 
     if lrv <= 0.0:
+        if np.isclose(mean_d, 0.0):
+            return {
+                "n_obs": t_len,
+                "horizon": horizon,
+                "mean_loss_diff": 0.0,
+                "dm_stat": 0.0,
+                "dm_hln_stat": 0.0,
+                "p_value": 1.0,
+                "significant_0_05": False,
+            }
+        signed_inf = float(np.sign(mean_d) * np.inf)
         return {
             "n_obs": t_len,
             "horizon": horizon,
             "mean_loss_diff": mean_d,
-            "dm_stat": 0.0,
-            "dm_hln_stat": 0.0,
-            "p_value": 1.0,
-            "significant_0_05": False,
+            "dm_stat": signed_inf,
+            "dm_hln_stat": signed_inf,
+            "p_value": 0.0,
+            "significant_0_05": True,
         }
 
     var_mean = lrv / t_len
