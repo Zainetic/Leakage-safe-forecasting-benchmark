@@ -2,7 +2,7 @@ PYTHON ?= .venv/Scripts/python.exe
 RUFF ?= .venv/Scripts/ruff.exe
 PYTEST ?= .venv/Scripts/pytest.exe
 
-.PHONY: data bench leakage-demo test report
+.PHONY: data bench leakage-demo probabilistic test report
 
 data:
 	$(PYTHON) -m scripts.download_data
@@ -12,6 +12,9 @@ bench:
 
 leakage-demo:
 	$(PYTHON) -m scripts.run_leakage_demo
+
+probabilistic:
+	$(PYTHON) -m scripts.run_probabilistic
 
 test:
 	$(RUFF) check src scripts tests

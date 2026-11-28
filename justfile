@@ -16,6 +16,9 @@ bench:
 leakage-demo:
     {{python}} -m scripts.run_leakage_demo
 
+probabilistic:
+    {{python}} -m scripts.run_probabilistic
+
 test:
     {{ruff}} check src scripts tests
     {{pytest}}

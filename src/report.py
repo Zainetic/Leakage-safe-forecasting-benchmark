@@ -272,6 +272,27 @@ def write_summary_markdown(results_dir: Path) -> Path:
         ]
     )
 
+    prob_path = results_dir / "rte_h24_probabilistic_summary.csv"
+    if prob_path.exists():
+        prob_df = pd.read_csv(prob_path)
+        lines.extend(
+            [
+                "## 7. Probabilistic Evaluation — 80% Prediction Intervals "
+                "(`results/rte_h24_probabilistic_summary.csv`)",
+            ]
+        )
+        for _, r in prob_df.iterrows():
+            lines.append(
+                f"- `{r['model']}` (`n={int(r['n_origins'])}`): coverage_80 mean "
+                f"`{r['coverage_80_mean'] * 100.0:.2f}%` "
+                f"(median `{r['coverage_80_median'] * 100.0:.2f}%`), "
+                f"mean width `{r['mean_width_80_mw']:.2f}` MW, "
+                f"pinball_q10 `{r['pinball_q10_mean']:.2f}`, "
+                f"pinball_q90 `{r['pinball_q90_mean']:.2f}`, "
+                f"pinball_mean_80 `{r['pinball_mean_80']:.2f}`."
+            )
+        lines.append("")
+
     out_path = results_dir / "SUMMARY.md"
     out_path.write_text("\n".join(lines), encoding="utf-8")
     return out_path

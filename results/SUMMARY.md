@@ -59,3 +59,8 @@ Every number below is read directly from files in `results/`.
 - Model: `amazon/chronos-bolt-small` (HF release `2024-11-26`, context length `2048`, native prediction length `64`).
 - RTE France: Temporally unseen for 2025-2026 evaluation origins (strictly postdates Nov 2024 release); domain-adjacent to public electricity load datasets in pretraining.
 - M4 Hourly: CONTAMINATED / IN-DOMAIN: M4 (Hourly) is explicitly in Benchmark I (In-Domain) of the Chronos paper. Never report M4 Hourly as zero-shot.
+
+## 7. Probabilistic Evaluation — 80% Prediction Intervals (`results/rte_h24_probabilistic_summary.csv`)
+- `lightgbm_quantile` (`n=12`): coverage_80 mean `75.35%` (median `75.00%`), mean width `2648.54` MW, pinball_q10 `209.83`, pinball_q90 `200.86`, pinball_mean_80 `205.35`.
+- `chronos_bolt_small` (`n=12`): coverage_80 mean `90.97%` (median `100.00%`), mean width `3900.78` MW, pinball_q10 `320.72`, pinball_q90 `192.42`, pinball_mean_80 `256.57`.
+- `auto_arima` (`n=12`): coverage_80 mean `94.79%` (median `97.92%`), mean width `7702.25` MW, pinball_q10 `557.91`, pinball_q90 `259.41`, pinball_mean_80 `408.66`.

@@ -125,6 +125,42 @@ def compute_metrics(
     }
 
 
+def pinball_loss(y_true: np.ndarray, y_pred_q: np.ndarray, alpha: float) -> float:
+    """Compute mean pinball (quantile) loss for quantile level `alpha` in (0, 1)."""
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    yt = np.asarray(y_true, dtype=np.float64)
+    yq = np.asarray(y_pred_q, dtype=np.float64)
+    diff = yt - yq
+    loss = np.maximum(alpha * diff, (alpha - 1.0) * diff)
+    return float(np.mean(loss))
+
+
+def compute_interval_metrics(
+    y_true: np.ndarray,
+    y_lo_80: np.ndarray,
+    y_hi_80: np.ndarray,
+) -> dict[str, float]:
+    """Compute empirical 80% coverage, interval width, and pinball losses (q=0.10, q=0.90)."""
+    yt = np.asarray(y_true, dtype=np.float64)
+    lo = np.asarray(y_lo_80, dtype=np.float64)
+    hi = np.asarray(y_hi_80, dtype=np.float64)
+    if not (yt.shape == lo.shape == hi.shape):
+        raise ValueError("y_true, y_lo_80, and y_hi_80 must have identical shapes.")
+
+    coverage = float(np.mean((yt >= lo) & (yt <= hi)))
+    mean_width = float(np.mean(hi - lo))
+    q10_loss = pinball_loss(yt, lo, alpha=0.10)
+    q90_loss = pinball_loss(yt, hi, alpha=0.90)
+    return {
+        "coverage_80": coverage,
+        "mean_width_80": mean_width,
+        "pinball_q10": q10_loss,
+        "pinball_q90": q90_loss,
+        "pinball_mean_80": 0.5 * (q10_loss + q90_loss),
+    }
+
+
 def summarize_against_baseline(
     per_origin_df: pd.DataFrame,
     baseline_model: str = "seasonal_naive_24",

@@ -46,11 +46,13 @@ CHRONOS_CONTAMINATION_AUDIT: dict[str, object] = {
 
 @dataclass
 class ForecastOutput:
-    """Container for point forecasts and optional diagnostics from a single origin."""
+    """Container for point forecasts and optional prediction intervals from a single origin."""
 
     model_name: str
     y_pred: np.ndarray
     metadata: dict[str, Any] = field(default_factory=dict)
+    y_lo_80: np.ndarray | None = None
+    y_hi_80: np.ndarray | None = None
 
 
 def predict_naive(y_train: np.ndarray, horizon: int) -> ForecastOutput:
@@ -77,6 +79,7 @@ def predict_auto_arima(
     ds_col: str = "ds",
     y_col: str = "y",
     uid_col: str = "unique_id",
+    include_80_intervals: bool = False,
 ) -> ForecastOutput:
     """Fit statsforecast AutoARIMA strictly on `train_df` and forecast `horizon` steps."""
     sf_df = train_df[[uid_col, ds_col, y_col]].copy()
@@ -92,12 +95,16 @@ def predict_auto_arima(
     )
     sf = StatsForecast(models=[model], freq=freq, n_jobs=1)
     sf.fit(sf_df)
-    fc = sf.predict(h=horizon)
+    fc = sf.predict(h=horizon, level=[80]) if include_80_intervals else sf.predict(h=horizon)
     preds = fc["AutoARIMA"].to_numpy(dtype=np.float64)
+    lo_80 = fc["AutoARIMA-lo-80"].to_numpy(dtype=np.float64) if include_80_intervals else None
+    hi_80 = fc["AutoARIMA-hi-80"].to_numpy(dtype=np.float64) if include_80_intervals else None
     return ForecastOutput(
         model_name="auto_arima",
         y_pred=preds,
         metadata={"season_length": season_length, "train_len": len(sf_df)},
+        y_lo_80=lo_80,
+        y_hi_80=hi_80,
     )
 
 
@@ -237,6 +244,104 @@ class LightGBMDirectForecaster:
             },
         )
 
+    def fit_and_predict_quantiles(
+        self,
+        train_df: pd.DataFrame,
+        ds_col: str = "ds",
+        y_col: str = "y",
+    ) -> ForecastOutput:
+        """Fit train-only LightGBM quantile models (0.10, 0.50, 0.90) for 80% intervals."""
+        df = train_df.reset_index(drop=True)
+        n_train = len(df)
+        val_len = min(self.inner_val_hours, max(self.horizon + 24, n_train // 6))
+        split_idx = n_train - val_len
+        if split_idx - self.min_history < self.horizon + 24:
+            raise ValueError("Training window too short for inner chronological validation split.")
+
+        # Select hyperparameters strictly on inner chronological split using q=0.50 pinball loss
+        inner_train_df = df.iloc[:split_idx].reset_index(drop=True)
+        inner_train_origins = self._select_training_origins(self.min_history, len(inner_train_df))
+        x_itr, y_itr, _ = build_direct_horizon_matrix(
+            inner_train_df, self.horizon, inner_train_origins, include_targets=True,
+            ds_col=ds_col, y_col=y_col,
+        )
+        inner_val_origins = np.arange(
+            split_idx, n_train - self.horizon, max(self.horizon, 24), dtype=np.int64
+        )
+        if len(inner_val_origins) == 0:
+            inner_val_origins = np.array([split_idx], dtype=np.int64)
+        x_ival, y_ival, _ = build_direct_horizon_matrix(
+            df, self.horizon, inner_val_origins, include_targets=True, ds_col=ds_col, y_col=y_col
+        )
+
+        inner_scaler = StandardScaler()
+        x_itr_scaled = inner_scaler.fit_transform(x_itr.to_numpy(dtype=np.float64))
+        x_ival_scaled = inner_scaler.transform(x_ival.to_numpy(dtype=np.float64))
+
+        best_mae = float("inf")
+        best_cfg: dict[str, Any] = dict(self.PARAM_GRID[0])
+        for cfg in self.PARAM_GRID:
+            reg = lgb.LGBMRegressor(
+                objective="quantile",
+                alpha=0.5,
+                random_state=self.seed,
+                n_jobs=1,
+                verbose=-1,
+                subsample=0.85,
+                colsample_bytree=0.85,
+                **cfg,
+            )
+            reg.fit(x_itr_scaled, y_itr)
+            val_mae = float(np.mean(np.abs(y_ival - reg.predict(x_ival_scaled))))
+            if val_mae < best_mae:
+                best_mae = val_mae
+                best_cfg = dict(cfg)
+
+        full_origins = self._select_training_origins(self.min_history, n_train)
+        x_full, y_full, _ = build_direct_horizon_matrix(
+            df, self.horizon, full_origins, include_targets=True, ds_col=ds_col, y_col=y_col
+        )
+        self.feature_names_ = list(x_full.columns)
+        self.scaler_ = StandardScaler()
+        x_full_scaled = self.scaler_.fit_transform(x_full.to_numpy(dtype=np.float64))
+        self.scaler_fit_max_ds_ = df[ds_col].iloc[-1]
+        self.best_params_ = best_cfg
+
+        x_test, _, _ = build_direct_horizon_matrix(
+            df,
+            self.horizon,
+            np.array([n_train - 1], dtype=np.int64),
+            include_targets=False,
+            ds_col=ds_col,
+            y_col=y_col,
+        )
+        x_test_scaled = self.scaler_.transform(x_test.to_numpy(dtype=np.float64))
+
+        q_preds: dict[float, np.ndarray] = {}
+        for q in (0.10, 0.50, 0.90):
+            reg = lgb.LGBMRegressor(
+                objective="quantile",
+                alpha=q,
+                random_state=self.seed,
+                n_jobs=1,
+                verbose=-1,
+                subsample=0.85,
+                colsample_bytree=0.85,
+                **best_cfg,
+            )
+            reg.fit(x_full_scaled, y_full)
+            q_preds[q] = reg.predict(x_test_scaled).astype(np.float64)
+
+        # Enforce non-crossing quantile ordering (lo <= med <= hi)
+        stacked = np.sort(np.vstack([q_preds[0.10], q_preds[0.50], q_preds[0.90]]), axis=0)
+        return ForecastOutput(
+            model_name="lightgbm_quantile",
+            y_pred=stacked[1],
+            metadata={"best_params": best_cfg, "scaler_fit_max_ds": str(self.scaler_fit_max_ds_)},
+            y_lo_80=stacked[0],
+            y_hi_80=stacked[2],
+        )
+
 
 class ChronosBoltZeroShotForecaster:
     """Zero-shot wrapper for `amazon/chronos-bolt-small` with fixed context length."""
@@ -284,18 +389,20 @@ class ChronosBoltZeroShotForecaster:
                 prediction_length=horizon,
                 quantile_levels=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
             )
-            medians = quantiles[:, :, 4].cpu().numpy().astype(np.float64)
-            for idx, pred in enumerate(medians):
+            q_np = quantiles.cpu().numpy().astype(np.float64)
+            for idx in range(len(batch_np)):
                 ctx_used = min(len(batch_np[idx]), self.context_length)
                 outputs.append(
                     ForecastOutput(
                         model_name="chronos_bolt_small",
-                        y_pred=pred,
+                        y_pred=q_np[idx, :, 4],
                         metadata={
                             "model_id": self.model_id,
                             "context_length_used": ctx_used,
                             "quantile": 0.5,
                         },
+                        y_lo_80=q_np[idx, :, 0],
+                        y_hi_80=q_np[idx, :, 8],
                     )
                 )
         return outputs

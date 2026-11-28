@@ -111,10 +111,22 @@ Source: [results/m4_h24_summary.csv](results/m4_h24_summary.csv) and [results/m4
 
 - `top2: chronos_bolt_small vs auto_arima`: DM-HLN stat = `-2.3295`, $p = 0.021863$ (significant).
 
+### RTE France `H=24h` Probabilistic Evaluation (80% Prediction Intervals, Stretch)
+Source: [results/rte_h24_probabilistic_summary.csv](results/rte_h24_probabilistic_summary.csv) (`just probabilistic`)
+
+| Model | Target Coverage | Empirical Coverage Mean (Median) | Mean Width (MW) | Pinball $q_{0.10}$ | Pinball $q_{0.90}$ | Mean Pinball Loss (80% PI) |
+|---|---:|---:|---:|---:|---:|---:|
+| `lightgbm_quantile` | 80.00% | **75.35%** (75.00%) | **2648.54** | 209.83 | 200.86 | **205.35** |
+| `chronos_bolt_small` | 80.00% | 90.97% (100.00%) | 3900.78 | 320.72 | **192.42** | 256.57 |
+| `auto_arima` | 80.00% | 94.79% (97.92%) | 7702.25 | 557.91 | 259.41 | 408.66 |
+
+- `lightgbm_quantile` achieves the sharpest intervals (`2,648.54` MW) and lowest mean pinball loss (`205.35`), with slight uncalibrated under-coverage (`75.35%` vs 80% target). `chronos_bolt_small` and `auto_arima` over-cover (`90.97%` and `94.79%`) during calmer spring/summer weeks relative to full-year training variance.
+
 ### Plots
 ![Forecasts vs Actuals (Origin 11)](results/plot_forecasts_vs_actuals.png)
 ![MASE Across Walk-Forward Origins](results/plot_mase_by_origin.png)
 ![Mean MASE Comparison](results/plot_mase_bar.png)
+![80% Prediction Intervals (Origin 11)](results/plot_intervals_origin11.png)
 
 ---
 
@@ -154,7 +166,7 @@ Per the `amazon/chronos-bolt-small` Hugging Face model card (released `2024-11-2
 
 1. **Single country / single aggregate series**: Primary evaluation covers one national aggregate series (France RTE load); conclusions do not automatically generalize to volatile, intermittent, or sub-hourly meter-level series.
 2. **Aggregate national load is relatively smooth**: Strong 24h and 168h seasonality makes `seasonal_naive_24` a strong baseline (`0.560432` MASE at `H=24h` during March–August 2026).
-3. **No probabilistic evaluation**: Only point forecasts (and Chronos `0.5` median quantile) are scored; prediction interval coverage and pinball loss are not evaluated in this version.
+3. **Limited probabilistic calibration**: `H=24h` 80% prediction intervals (`just probabilistic`) are evaluated without post-hoc conformal calibration (`lightgbm_quantile` under-covers slightly at `75.35%`, while `auto_arima` and `chronos_bolt_small` over-cover at `94.79%` and `90.97%`), and `H=168h` / M4 remain point-only.
 4. **Foundation model not tuned or covariate-augmented**: `amazon/chronos-bolt-small` runs strictly univariate zero-shot without fine-tuning or French holiday/temperature covariates, whereas `lightgbm_direct` uses French public holidays (`holidays.France()`). Also note Chronos-Bolt recommends `prediction_length <= 64`, so `H=168h` uses autoregressive rollout beyond its native 64-step decoder.
 5. **Compute limits**: All runs executed on CPU; `AutoARIMA` used `max_p=2, max_q=2, max_P=1, max_Q=1, approximation=True` (omitting dual 24h+168h seasonality), and `LightGBM` at `H=168h` used `origin_stride=24` (`stride=6` at `H=24h`) to keep CPU runtime tractable.
 
