@@ -1,13 +1,50 @@
+# Virtual environments
 .venv/
+venv/
+env/
+
+# Python caches & build artifacts
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# Experiment tracking & large raw/processed data
 mlruns/
 mlartifacts/
+mlflow.db
 data/raw/
 data/processed/
+*.parquet
+*.pt
+*.ckpt
+*.safetensors
+*.pkl
+*.joblib
+results/_tmp_*
+
+# Secrets & environment variables
+.env
+.env.*
+*.key
+*.pem
+
+# IDE & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
 .DS_Store
 Thumbs.db
+
+# Personal interview notes
 docs/INTERVIEW_NOTES.md
