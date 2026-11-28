@@ -43,7 +43,7 @@ def build_causal_timestamp_features(
         ts_paris = pd.to_datetime(df[ds_col], utc=True).dt.tz_convert("Europe/Paris")
         hol_dates = _french_holiday_dates(ts_paris.dt.year.unique().tolist())
         out["hour_paris"] = ts_paris.dt.hour.astype(np.int16)
-        out["dayofweek_paris"] = ts_paris.dt.dayofweek.astype(np.int16)
+        out["dayofweek_paris"] = ts_paris.dt.day_of_week.astype(np.int16)
         out["is_weekend"] = (out["dayofweek_paris"] >= 5).astype(np.int8)
         out["is_holiday_fr"] = ts_paris.dt.date.isin(hol_dates).astype(np.int8)
     else:
@@ -142,7 +142,7 @@ def build_direct_horizon_matrix(
         hol_dates = _french_holiday_dates(target_paris.dt.year.unique().tolist())
 
         repeated_state["hour_paris"] = target_paris.dt.hour.to_numpy(dtype=np.int16)
-        repeated_state["dayofweek_paris"] = target_paris.dt.dayofweek.to_numpy(dtype=np.int16)
+        repeated_state["dayofweek_paris"] = target_paris.dt.day_of_week.to_numpy(dtype=np.int16)
         repeated_state["month_paris"] = target_paris.dt.month.to_numpy(dtype=np.int16)
         repeated_state["is_weekend"] = (repeated_state["dayofweek_paris"] >= 5).astype(np.int8)
         repeated_state["is_holiday_fr"] = target_paris.dt.date.isin(hol_dates).astype(np.int8)
