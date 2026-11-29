@@ -1,7 +1,8 @@
-"""Phase 7 probabilistic evaluation: 80% prediction intervals, coverage, and pinball loss."""
+"""Phase 7 probabilistic evaluation: 80% intervals, causal Split CQR, coverage, and pinball loss."""
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import matplotlib
@@ -14,13 +15,68 @@ from src.data import sha256_file
 from src.models import (
     CHRONOS_CONTEXT_LENGTH,
     ChronosBoltZeroShotForecaster,
+    ForecastOutput,
     LightGBMDirectForecaster,
     predict_auto_arima,
+    predict_mstl,
 )
-from src.validation import compute_interval_metrics, generate_walk_forward_splits
+from src.validation import (
+    apply_split_conformal_cqr,
+    compute_cqr_nonconformity_qhat,
+    compute_interval_metrics,
+    generate_walk_forward_splits,
+)
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+
+
+def _calibrate_chronos_origin_cqr(
+    forecaster: ChronosBoltZeroShotForecaster,
+    y_train: np.ndarray,
+    raw_output: ForecastOutput,
+    horizon: int,
+    cal_windows: int = 14,
+    alpha: float = 0.20,
+) -> ForecastOutput:
+    """Calibrate Chronos 80% intervals strictly from trailing train-window residuals."""
+    assert raw_output.y_lo_80 is not None and raw_output.y_hi_80 is not None
+    n_train = len(y_train)
+    cal_len = min(cal_windows * horizon + horizon, max(horizon * 3, n_train // 8))
+    cal_start = max(horizon, n_train - cal_len)
+    cal_origins = np.arange(cal_start, n_train - horizon, horizon, dtype=np.int64)
+    if len(cal_origins) == 0:
+        cal_origins = np.array([cal_start], dtype=np.int64)
+
+    cal_contexts = [y_train[: int(idx) + 1] for idx in cal_origins]
+    cal_preds = forecaster.predict_batch(cal_contexts, horizon=horizon)
+
+    y_cal_list: list[np.ndarray] = []
+    lo_cal_list: list[np.ndarray] = []
+    hi_cal_list: list[np.ndarray] = []
+    for idx, out in zip(cal_origins, cal_preds, strict=True):
+        assert out.y_lo_80 is not None and out.y_hi_80 is not None
+        y_cal_list.append(y_train[int(idx) + 1 : int(idx) + 1 + horizon])
+        lo_cal_list.append(out.y_lo_80)
+        hi_cal_list.append(out.y_hi_80)
+
+    y_cal = np.concatenate(y_cal_list)
+    lo_cal = np.concatenate(lo_cal_list)
+    hi_cal = np.concatenate(hi_cal_list)
+    q_hat = compute_cqr_nonconformity_qhat(y_cal, lo_cal, hi_cal, alpha=alpha)
+    cal_lo, cal_hi = apply_split_conformal_cqr(raw_output.y_lo_80, raw_output.y_hi_80, q_hat)
+
+    return ForecastOutput(
+        model_name="chronos_cqr",
+        y_pred=raw_output.y_pred,
+        metadata={
+            **raw_output.metadata,
+            "cqr_qhat": q_hat,
+            "cal_points": int(len(y_cal)),
+        },
+        y_lo_80=cal_lo,
+        y_hi_80=cal_hi,
+    )
 
 
 def run_probabilistic_benchmark(
@@ -37,10 +93,12 @@ def run_probabilistic_benchmark(
     lgbm_origin_stride: int = 6,
     lgbm_inner_val_hours: int = 14 * 24,
     include_auto_arima: bool = True,
+    include_mstl: bool = True,
     include_chronos: bool = True,
+    include_cqr: bool = True,
     experiment_name: str = "leakage-safe-forecasting-benchmark",
 ) -> pd.DataFrame:
-    """Evaluate 80% prediction intervals across expanding-window walk-forward origins."""
+    """Evaluate 80% prediction intervals and causal Split CQR across walk-forward origins."""
     results_dir.mkdir(parents=True, exist_ok=True)
     splits = generate_walk_forward_splits(
         df,
@@ -50,13 +108,14 @@ def run_probabilistic_benchmark(
         min_train_size=min_train_size,
     )
 
+    chronos_forecaster: ChronosBoltZeroShotForecaster | None = None
     chronos_outputs = None
     if include_chronos:
-        forecaster = ChronosBoltZeroShotForecaster(
+        chronos_forecaster = ChronosBoltZeroShotForecaster(
             context_length=CHRONOS_CONTEXT_LENGTH, batch_size=12
         )
         contexts = [df["y"].iloc[: sp.train_end_idx].to_numpy(dtype=np.float64) for sp in splits]
-        chronos_outputs = forecaster.predict_batch(contexts, horizon=horizon)
+        chronos_outputs = chronos_forecaster.predict_batch(contexts, horizon=horizon)
 
     per_origin_rows: list[dict[str, object]] = []
     interval_rows: list[dict[str, object]] = []
@@ -64,13 +123,20 @@ def run_probabilistic_benchmark(
     for idx, sp in enumerate(splits):
         train_df = df.iloc[: sp.train_end_idx].reset_index(drop=True)
         test_df = df.iloc[sp.test_start_idx : sp.test_start_idx + horizon].reset_index(drop=True)
+        y_train = train_df["y"].to_numpy(dtype=np.float64)
         y_true = test_df["y"].to_numpy(dtype=np.float64)
 
-        outputs = []
+        outputs: list[ForecastOutput] = []
         if include_auto_arima:
             outputs.append(
                 predict_auto_arima(
                     train_df, horizon=horizon, season_length=24, include_80_intervals=True
+                )
+            )
+        if include_mstl:
+            outputs.append(
+                predict_mstl(
+                    train_df, horizon=horizon, season_lengths=(24, 168), include_80_intervals=True
                 )
             )
         lgbm_q = LightGBMDirectForecaster(
@@ -80,8 +146,27 @@ def run_probabilistic_benchmark(
             inner_val_hours=lgbm_inner_val_hours,
         )
         outputs.append(lgbm_q.fit_and_predict_quantiles(train_df))
-        if chronos_outputs is not None:
-            outputs.append(chronos_outputs[idx])
+        if include_cqr:
+            lgbm_cqr = LightGBMDirectForecaster(
+                horizon=horizon,
+                seed=seed,
+                origin_stride=lgbm_origin_stride,
+                inner_val_hours=lgbm_inner_val_hours,
+            )
+            outputs.append(lgbm_cqr.fit_and_predict_quantiles_cqr(train_df))
+
+        if chronos_outputs is not None and chronos_forecaster is not None:
+            raw_chronos = chronos_outputs[idx]
+            outputs.append(raw_chronos)
+            if include_cqr:
+                outputs.append(
+                    _calibrate_chronos_origin_cqr(
+                        chronos_forecaster,
+                        y_train=y_train,
+                        raw_output=raw_chronos,
+                        horizon=horizon,
+                    )
+                )
 
         for out in outputs:
             assert out.y_lo_80 is not None and out.y_hi_80 is not None
@@ -91,6 +176,7 @@ def run_probabilistic_benchmark(
                     "origin_id": sp.origin_id,
                     "origin_ds": str(sp.origin_ds),
                     "model": out.model_name,
+                    "cqr_qhat": float(out.metadata.get("cqr_qhat", 0.0)),
                     **im,
                 }
             )
@@ -120,6 +206,7 @@ def run_probabilistic_benchmark(
                 "coverage_80_median": float(grp["coverage_80"].median()),
                 "coverage_gap_from_80_pct": float((grp["coverage_80"].mean() - 0.80) * 100.0),
                 "mean_width_80_mw": float(grp["mean_width_80"].mean()),
+                "cqr_qhat_mean_mw": float(grp["cqr_qhat"].mean()),
                 "pinball_q10_mean": float(grp["pinball_q10"].mean()),
                 "pinball_q90_mean": float(grp["pinball_q90"].mean()),
                 "pinball_mean_80": float(grp["pinball_mean_80"].mean()),
@@ -141,15 +228,21 @@ def run_probabilistic_benchmark(
     plot_path = results_dir / f"plot_intervals_origin{target_origin}.png"
     sub_plot = intervals_df[intervals_df["origin_id"] == target_origin]
     models = sub_plot["model"].unique().tolist()
-    fig, axes = plt.subplots(1, len(models), figsize=(4.5 * len(models), 4.0), sharey=True)
-    if len(models) == 1:
-        axes = [axes]
+    ncols = min(3, len(models))
+    nrows = math.ceil(len(models) / ncols)
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(4.5 * ncols, 3.8 * nrows), sharey=True, squeeze=False
+    )
+    flat_axes = axes.ravel()
     palette = {
         "auto_arima": "#d95f02",
+        "mstl": "#e6ab02",
         "lightgbm_quantile": "#1b9e77",
+        "lightgbm_cqr": "#006d2c",
         "chronos_bolt_small": "#7570b3",
+        "chronos_cqr": "#54278f",
     }
-    for ax, model in zip(axes, models, strict=True):
+    for ax, model in zip(flat_axes, models, strict=False):
         msub = sub_plot[sub_plot["model"] == model].sort_values("step")
         steps = msub["step"].to_numpy()
         c = palette.get(model, "#2b5c8f")
@@ -158,11 +251,20 @@ def run_probabilistic_benchmark(
         )
         ax.plot(steps, msub["y_pred"], color=c, linewidth=1.6, label="Median/Point")
         ax.plot(steps, msub["y_true"], color="black", linewidth=1.8, linestyle="--", label="Actual")
-        ax.set_title(model)
+        cov_orig = float(
+            per_origin_df.loc[
+                (per_origin_df["origin_id"] == target_origin) & (per_origin_df["model"] == model),
+                "coverage_80",
+            ].iloc[0]
+        )
+        ax.set_title(f"{model} (cov={cov_orig * 100:.1f}%)")
         ax.set_xlabel("Horizon Step (h)")
         ax.grid(alpha=0.25)
         ax.legend(loc="upper left", fontsize=8)
-    axes[0].set_ylabel("Consumption (MW)")
+    for ax in flat_axes[len(models) :]:
+        ax.set_visible(False)
+    for r in range(nrows):
+        axes[r, 0].set_ylabel("Consumption (MW)")
     fig.suptitle(f"RTE France H={horizon}h: 80% Prediction Intervals (Origin {target_origin})")
     fig.tight_layout()
     fig.savefig(plot_path, dpi=150)
@@ -191,6 +293,7 @@ def run_probabilistic_benchmark(
                     {
                         "coverage_80_mean": float(row["coverage_80_mean"]),
                         "mean_width_80_mw": float(row["mean_width_80_mw"]),
+                        "cqr_qhat_mean_mw": float(row["cqr_qhat_mean_mw"]),
                         "pinball_mean_80": float(row["pinball_mean_80"]),
                     }
                 )

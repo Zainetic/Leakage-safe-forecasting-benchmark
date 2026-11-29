@@ -10,11 +10,13 @@ import numpy as np
 import pandas as pd
 import torch
 from chronos import BaseChronosPipeline
+from sklearn.inspection import permutation_importance
 from sklearn.preprocessing import StandardScaler
 from statsforecast import StatsForecast
-from statsforecast.models import AutoARIMA
+from statsforecast.models import MSTL, AutoARIMA
 
 from src.features import build_direct_horizon_matrix
+from src.validation import apply_split_conformal_cqr, compute_cqr_nonconformity_qhat
 
 CHRONOS_MODEL_ID = "amazon/chronos-bolt-small"
 CHRONOS_CONTEXT_LENGTH = 2048
@@ -71,6 +73,36 @@ def predict_seasonal_naive(y_train: np.ndarray, horizon: int, season_length: int
     return ForecastOutput(model_name=f"seasonal_naive_{season_length}", y_pred=preds)
 
 
+def _predict_statsforecast(
+    train_df: pd.DataFrame,
+    horizon: int,
+    model_obj: Any,
+    model_name: str,
+    col_prefix: str,
+    metadata: dict[str, Any],
+    ds_col: str = "ds",
+    y_col: str = "y",
+    uid_col: str = "unique_id",
+    include_80_intervals: bool = False,
+) -> ForecastOutput:
+    """Fit a StatsForecast model strictly on `train_df` and extract point + 80% intervals."""
+    sf_df = train_df[[uid_col, ds_col, y_col]].copy()
+    freq: str | int = "h" if pd.api.types.is_datetime64_any_dtype(sf_df[ds_col]) else 1
+    sf = StatsForecast(models=[model_obj], freq=freq, n_jobs=1)
+    sf.fit(sf_df)
+    fc = sf.predict(h=horizon, level=[80]) if include_80_intervals else sf.predict(h=horizon)
+    preds = fc[col_prefix].to_numpy(dtype=np.float64)
+    lo_80 = fc[f"{col_prefix}-lo-80"].to_numpy(dtype=np.float64) if include_80_intervals else None
+    hi_80 = fc[f"{col_prefix}-hi-80"].to_numpy(dtype=np.float64) if include_80_intervals else None
+    return ForecastOutput(
+        model_name=model_name,
+        y_pred=preds,
+        metadata={"train_len": len(sf_df), **metadata},
+        y_lo_80=lo_80,
+        y_hi_80=hi_80,
+    )
+
+
 def predict_auto_arima(
     train_df: pd.DataFrame,
     horizon: int,
@@ -81,8 +113,6 @@ def predict_auto_arima(
     include_80_intervals: bool = False,
 ) -> ForecastOutput:
     """Fit statsforecast AutoARIMA strictly on `train_df` and forecast `horizon` steps."""
-    sf_df = train_df[[uid_col, ds_col, y_col]].copy()
-    freq: str | int = "h" if pd.api.types.is_datetime64_any_dtype(sf_df[ds_col]) else 1
     model = AutoARIMA(
         season_length=season_length,
         max_p=2,
@@ -92,18 +122,52 @@ def predict_auto_arima(
         approximation=True,
         stepwise=True,
     )
-    sf = StatsForecast(models=[model], freq=freq, n_jobs=1)
-    sf.fit(sf_df)
-    fc = sf.predict(h=horizon, level=[80]) if include_80_intervals else sf.predict(h=horizon)
-    preds = fc["AutoARIMA"].to_numpy(dtype=np.float64)
-    lo_80 = fc["AutoARIMA-lo-80"].to_numpy(dtype=np.float64) if include_80_intervals else None
-    hi_80 = fc["AutoARIMA-hi-80"].to_numpy(dtype=np.float64) if include_80_intervals else None
-    return ForecastOutput(
+    return _predict_statsforecast(
+        train_df=train_df,
+        horizon=horizon,
+        model_obj=model,
         model_name="auto_arima",
-        y_pred=preds,
-        metadata={"season_length": season_length, "train_len": len(sf_df)},
-        y_lo_80=lo_80,
-        y_hi_80=hi_80,
+        col_prefix="AutoARIMA",
+        metadata={"season_length": season_length},
+        ds_col=ds_col,
+        y_col=y_col,
+        uid_col=uid_col,
+        include_80_intervals=include_80_intervals,
+    )
+
+
+def resolve_mstl_seasons(
+    n_obs: int,
+    requested: tuple[int, ...] = (24, 168),
+) -> list[int]:
+    """Return seasonal periods supported by series length (`n_obs >= 2 * period`)."""
+    valid = [s for s in requested if n_obs >= 2 * s]
+    return valid if valid else [min(requested)]
+
+
+def predict_mstl(
+    train_df: pd.DataFrame,
+    horizon: int,
+    season_lengths: tuple[int, ...] = (24, 168),
+    ds_col: str = "ds",
+    y_col: str = "y",
+    uid_col: str = "unique_id",
+    include_80_intervals: bool = False,
+) -> ForecastOutput:
+    """Fit multi-seasonal MSTL (24h + 168h) strictly on `train_df` and forecast `horizon` steps."""
+    seasons = resolve_mstl_seasons(len(train_df), requested=season_lengths)
+    model = MSTL(season_length=seasons)
+    return _predict_statsforecast(
+        train_df=train_df,
+        horizon=horizon,
+        model_obj=model,
+        model_name="mstl",
+        col_prefix="MSTL",
+        metadata={"season_lengths": seasons},
+        ds_col=ds_col,
+        y_col=y_col,
+        uid_col=uid_col,
+        include_80_intervals=include_80_intervals,
     )
 
 
@@ -135,6 +199,7 @@ class LightGBMDirectForecaster:
         self.best_params_: dict[str, Any] = {}
         self.feature_names_: list[str] = []
         self.scaler_fit_max_ds_: object = None
+        self.inner_importance_: dict[str, float] = {}
 
     def _select_training_origins(self, start_idx: int, end_idx: int) -> np.ndarray:
         """Select valid origin indices `i` such that `[i - min_history, i + horizon]` is inside."""
@@ -195,6 +260,7 @@ class LightGBMDirectForecaster:
 
         best_mae = float("inf")
         best_cfg: dict[str, Any] = dict(self.PARAM_GRID[0])
+        best_inner_reg: lgb.LGBMRegressor | None = None
         base_kwargs: dict[str, Any] = {
             "objective": objective,
             "random_state": self.seed,
@@ -214,6 +280,7 @@ class LightGBMDirectForecaster:
             if val_mae < best_mae:
                 best_mae = val_mae
                 best_cfg = dict(cfg)
+                best_inner_reg = reg
 
         # Refit final scaler strictly on outer `train_df`
         full_origins = self._select_training_origins(self.min_history, n_train)
@@ -221,6 +288,21 @@ class LightGBMDirectForecaster:
             df, self.horizon, full_origins, include_targets=True, ds_col=ds_col, y_col=y_col
         )
         self.feature_names_ = list(x_full.columns)
+        if best_inner_reg is not None:
+            # Permutation importance strictly on the held-out inner tail (zero test leakage)
+            perm = permutation_importance(
+                best_inner_reg,
+                x_ival_scaled,
+                y_ival,
+                scoring="neg_mean_absolute_error",
+                n_repeats=5,
+                random_state=self.seed,
+                n_jobs=1,
+            )
+            self.inner_importance_ = {
+                col: float(imp)
+                for col, imp in zip(self.feature_names_, perm.importances_mean, strict=True)
+            }
         self.scaler_ = StandardScaler()
         x_full_scaled = self.scaler_.fit_transform(x_full.to_numpy(dtype=np.float64))
         self.scaler_fit_max_ds_ = df[ds_col].iloc[-1]
@@ -263,21 +345,18 @@ class LightGBMDirectForecaster:
                 "inner_val_mae": best_mae,
                 "n_train_rows": int(len(x_full_scaled)),
                 "scaler_fit_max_ds": str(self.scaler_fit_max_ds_),
+                "inner_importance": dict(self.inner_importance_),
             },
         )
 
-    def fit_and_predict_quantiles(
+    def _fit_quantile_bundle(
         self,
-        train_df: pd.DataFrame,
-        ds_col: str = "ds",
-        y_col: str = "y",
-    ) -> ForecastOutput:
-        """Fit train-only LightGBM quantile models (0.10, 0.50, 0.90) for 80% intervals."""
-        x_full_scaled, y_full, x_test_scaled, best_cfg, best_mae = self._tune_and_prepare(
-            train_df=train_df, objective="quantile", alpha=0.5, ds_col=ds_col, y_col=y_col
-        )
-
-        q_preds: dict[float, np.ndarray] = {}
+        x_train: np.ndarray,
+        y_train: np.ndarray,
+        best_cfg: dict[str, Any],
+    ) -> dict[float, lgb.LGBMRegressor]:
+        """Train quantile regressors for q in {0.10, 0.50, 0.90}."""
+        regs: dict[float, lgb.LGBMRegressor] = {}
         for q in (0.10, 0.50, 0.90):
             reg = lgb.LGBMRegressor(
                 objective="quantile",
@@ -289,22 +368,105 @@ class LightGBMDirectForecaster:
                 colsample_bytree=0.85,
                 **best_cfg,
             )
-            reg.fit(x_full_scaled, y_full)
-            q_preds[q] = reg.predict(x_test_scaled).astype(np.float64)
+            reg.fit(x_train, y_train)
+            regs[q] = reg
+        return regs
 
-        # Enforce non-crossing quantile ordering (lo <= med <= hi)
-        stacked = np.sort(np.vstack([q_preds[0.10], q_preds[0.50], q_preds[0.90]]), axis=0)
+    @staticmethod
+    def _predict_quantile_bundle(
+        regs: dict[float, lgb.LGBMRegressor],
+        x_scaled: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Predict non-crossing (q10, q50, q90) arrays."""
+        preds = [regs[q].predict(x_scaled).astype(np.float64) for q in (0.10, 0.50, 0.90)]
+        stacked = np.sort(np.vstack(preds), axis=0)
+        return stacked[0], stacked[1], stacked[2]
+
+    def fit_and_predict_quantiles(
+        self,
+        train_df: pd.DataFrame,
+        ds_col: str = "ds",
+        y_col: str = "y",
+    ) -> ForecastOutput:
+        """Fit train-only LightGBM quantile models (0.10, 0.50, 0.90) for 80% intervals."""
+        x_full_scaled, y_full, x_test_scaled, best_cfg, best_mae = self._tune_and_prepare(
+            train_df=train_df, objective="quantile", alpha=0.5, ds_col=ds_col, y_col=y_col
+        )
+        regs = self._fit_quantile_bundle(x_full_scaled, y_full, best_cfg)
+        lo_80, med, hi_80 = self._predict_quantile_bundle(regs, x_test_scaled)
         return ForecastOutput(
             model_name="lightgbm_quantile",
-            y_pred=stacked[1],
+            y_pred=med,
             metadata={
                 "best_params": best_cfg,
                 "inner_val_mae": best_mae,
                 "n_train_rows": int(len(x_full_scaled)),
                 "scaler_fit_max_ds": str(self.scaler_fit_max_ds_),
             },
-            y_lo_80=stacked[0],
-            y_hi_80=stacked[2],
+            y_lo_80=lo_80,
+            y_hi_80=hi_80,
+        )
+
+    def fit_and_predict_quantiles_cqr(
+        self,
+        train_df: pd.DataFrame,
+        cal_windows: int = 14,
+        alpha: float = 0.20,
+        ds_col: str = "ds",
+        y_col: str = "y",
+    ) -> ForecastOutput:
+        """Fit Split-CQR calibrated LightGBM quantile intervals using strictly train-tail data."""
+        df = train_df.reset_index(drop=True)
+        n_train = len(df)
+        cal_len = min(
+            cal_windows * self.horizon + self.horizon, max(self.horizon * 3, n_train // 8)
+        )
+        cal_split_idx = n_train - cal_len
+        proper_train = df.iloc[:cal_split_idx].reset_index(drop=True)
+
+        x_prop_scaled, y_prop, _, best_cfg, best_mae = self._tune_and_prepare(
+            train_df=proper_train, objective="quantile", alpha=0.5, ds_col=ds_col, y_col=y_col
+        )
+        assert self.scaler_ is not None
+        regs = self._fit_quantile_bundle(x_prop_scaled, y_prop, best_cfg)
+
+        # Evaluate strictly held-out trailing calibration windows within train_df (< n_train)
+        cal_origins = np.arange(cal_split_idx, n_train - self.horizon, self.horizon, dtype=np.int64)
+        if len(cal_origins) == 0:
+            cal_origins = np.array([cal_split_idx], dtype=np.int64)
+        x_cal, y_cal, _ = build_direct_horizon_matrix(
+            df, self.horizon, cal_origins, include_targets=True, ds_col=ds_col, y_col=y_col
+        )
+        assert y_cal is not None
+        x_cal_scaled = self.scaler_.transform(x_cal.to_numpy(dtype=np.float64))
+        cal_lo, _, cal_hi = self._predict_quantile_bundle(regs, x_cal_scaled)
+        q_hat = compute_cqr_nonconformity_qhat(y_cal, cal_lo, cal_hi, alpha=alpha)
+
+        # Predict at forecast origin `n_train - 1` and apply finite-sample conformal margin `q_hat`
+        x_test, _, _ = build_direct_horizon_matrix(
+            df,
+            self.horizon,
+            np.array([n_train - 1], dtype=np.int64),
+            include_targets=False,
+            ds_col=ds_col,
+            y_col=y_col,
+        )
+        x_test_scaled = self.scaler_.transform(x_test.to_numpy(dtype=np.float64))
+        raw_lo, med, raw_hi = self._predict_quantile_bundle(regs, x_test_scaled)
+        cal_test_lo, cal_test_hi = apply_split_conformal_cqr(raw_lo, raw_hi, q_hat)
+
+        return ForecastOutput(
+            model_name="lightgbm_cqr",
+            y_pred=med,
+            metadata={
+                "best_params": best_cfg,
+                "inner_val_mae": best_mae,
+                "cqr_qhat": q_hat,
+                "cal_points": int(len(y_cal)),
+                "proper_train_rows": int(len(x_prop_scaled)),
+            },
+            y_lo_80=cal_test_lo,
+            y_hi_80=cal_test_hi,
         )
 
 

@@ -10,7 +10,7 @@ PYTHON ?= $(VENV_BIN)/python$(EXE)
 RUFF ?= $(VENV_BIN)/ruff$(EXE)
 PYTEST ?= $(VENV_BIN)/pytest$(EXE)
 
-.PHONY: data verify-data bench leakage-demo probabilistic print test test-fast report
+.PHONY: data verify-data bench leakage-demo probabilistic diagnostics print test test-fast report
 
 data:
 	$(PYTHON) -m scripts.download_data
@@ -26,6 +26,9 @@ leakage-demo:
 
 probabilistic:
 	$(PYTHON) -m scripts.run_probabilistic
+
+diagnostics:
+	$(PYTHON) -m scripts.run_diagnostics
 
 print:
 	$(PYTHON) -m scripts.print_results

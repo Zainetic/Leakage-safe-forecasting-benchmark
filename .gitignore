@@ -14,9 +14,17 @@ dist/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.cache/
+.hf_cache/
+.uv-cache/
 .coverage
+.coverage.*
+coverage.xml
 htmlcov/
 .ipynb_checkpoints/
+*.tmp
+*.bak
+*.log
 
 # Experiment tracking & large raw/processed data
 mlruns/
@@ -45,6 +53,7 @@ results/_tmp_*
 *.swo
 .DS_Store
 Thumbs.db
+desktop.ini
 
 # Personal interview notes
 docs/INTERVIEW_NOTES.md

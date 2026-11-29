@@ -76,6 +76,21 @@ def main() -> None:
         print("\n=== DELIBERATE LEAKAGE DEMO (INTENTIONALLY BROKEN CONTROLS) ===")
         print(pd.read_csv(leak_file).to_string(index=False))
 
+    tel24_file = results_dir / "rte_h24_telemetry.csv"
+    if tel24_file.exists():
+        print("\n=== RTE France H=24h: LATENCY & MEMORY TELEMETRY ===")
+        print(pd.read_csv(tel24_file).to_string(index=False))
+
+    reg168_file = results_dir / "rte_h168_error_by_regime.csv"
+    if reg168_file.exists():
+        print("\n=== RTE France H=168h: MAE BY CALENDAR REGIME ===")
+        print(pd.read_csv(reg168_file).to_string(index=False))
+
+    imp_file = results_dir / "rte_h24_lgbm_inner_importance.csv"
+    if imp_file.exists():
+        print("\n=== LIGHTGBM H=24h: TOP CAUSAL TRAIN-TAIL PERMUTATION IMPORTANCES ===")
+        print(pd.read_csv(imp_file).head(10).to_string(index=False))
+
 
 if __name__ == "__main__":
     main()

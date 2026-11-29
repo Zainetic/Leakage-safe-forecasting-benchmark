@@ -1,4 +1,4 @@
-"""Tests for Phase 7 prediction intervals, pinball loss, coverage, and end-to-end causality."""
+"""Tests for Phase 7 prediction intervals, causal Split CQR, pinball loss, and causality."""
 
 from __future__ import annotations
 
@@ -27,17 +27,19 @@ def test_pinball_and_coverage_metrics() -> None:
 
 
 def test_quantile_models_non_crossing_and_end_to_end_perturbation(tmp_path: Path) -> None:
-    """Corrupting y after Origin 0 inside run_probabilistic_benchmark keeps Origin 0 invariant."""
-    df_clean = make_synthetic_hourly(n=520, seed=31, noise_std=150.0)
+    """Corrupting y after Origin 0 in run_probabilistic_benchmark keeps Origin 0 invariant."""
+    df_clean = make_synthetic_hourly(n=560, seed=31, noise_std=150.0)
     splits = generate_walk_forward_splits(
-        df_clean, n_origins=2, horizon=24, step=24, min_train_size=400
+        df_clean, n_origins=2, horizon=24, step=24, min_train_size=440
     )
     origin0_train_end = splits[0].train_end_idx
 
     df_corrupt = df_clean.copy()
-    df_corrupt.loc[origin0_train_end:, "y"] = 999999.0
+    rng = np.random.default_rng(123)
+    df_corrupt.loc[origin0_train_end:, "y"] = rng.uniform(
+        1e6, 9e6, size=len(df_corrupt) - origin0_train_end
+    )
 
-    # Unit check on direct AutoARIMA & LightGBM quantile output constraints
     tr = df_clean.iloc[:origin0_train_end].reset_index(drop=True)
     a1 = predict_auto_arima(tr, horizon=24, season_length=24, include_80_intervals=True)
     assert a1.y_lo_80 is not None and a1.y_hi_80 is not None
@@ -49,7 +51,7 @@ def test_quantile_models_non_crossing_and_end_to_end_perturbation(tmp_path: Path
     assert l1.y_lo_80 is not None and l1.y_hi_80 is not None
     assert np.all(l1.y_lo_80 <= l1.y_pred) and np.all(l1.y_pred <= l1.y_hi_80)
 
-    # End-to-end probabilistic pipeline on un-sliced full DataFrames
+    # End-to-end probabilistic pipeline (AutoARIMA, MSTL, LightGBM quantile, LightGBM CQR)
     for tag, frame in (("clean", df_clean), ("corrupt", df_corrupt)):
         run_probabilistic_benchmark(
             df=frame,
@@ -59,12 +61,14 @@ def test_quantile_models_non_crossing_and_end_to_end_perturbation(tmp_path: Path
             n_origins=2,
             horizon=24,
             step=24,
-            min_train_size=400,
+            min_train_size=440,
             origin_anchor_horizon=24,
             lgbm_origin_stride=24,
-            lgbm_inner_val_hours=72,
+            lgbm_inner_val_hours=48,
             include_auto_arima=True,
+            include_mstl=True,
             include_chronos=False,
+            include_cqr=True,
             experiment_name=f"pi-{tag}",
         )
 
@@ -73,6 +77,55 @@ def test_quantile_models_non_crossing_and_end_to_end_perturbation(tmp_path: Path
     iv_corrupt = pd.read_csv(tmp_path / "corrupt_res" / "rte_h24_probabilistic_intervals.csv")
     c0 = iv_clean[iv_clean["origin_id"] == 0].sort_values(["model", "step"])
     x0 = iv_corrupt[iv_corrupt["origin_id"] == 0].sort_values(["model", "step"])
-    assert set(c0["model"]) == {"auto_arima", "lightgbm_quantile"}
+    assert set(c0["model"]) == {"auto_arima", "mstl", "lightgbm_quantile", "lightgbm_cqr"}
     for col in ("y_pred", "y_lo_80", "y_hi_80"):
         np.testing.assert_array_equal(c0[col].to_numpy(), x0[col].to_numpy())
+
+
+@pytest.mark.chronos
+def test_chronos_cqr_end_to_end_future_perturbation_invariance(tmp_path: Path) -> None:
+    """Corrupting y after Origin 0 keeps Chronos raw and Chronos-CQR Origin 0 invariant."""
+    df_clean = make_synthetic_hourly(n=560, seed=45, noise_std=150.0)
+    splits = generate_walk_forward_splits(
+        df_clean, n_origins=2, horizon=24, step=24, min_train_size=440
+    )
+    origin0_train_end = splits[0].train_end_idx
+
+    df_corrupt = df_clean.copy()
+    rng = np.random.default_rng(456)
+    df_corrupt.loc[origin0_train_end:, "y"] = rng.uniform(
+        1e6, 9e6, size=len(df_corrupt) - origin0_train_end
+    )
+
+    for tag, frame in (("clean", df_clean), ("corrupt", df_corrupt)):
+        run_probabilistic_benchmark(
+            df=frame,
+            results_dir=tmp_path / f"{tag}_res",
+            mlruns_dir=tmp_path / f"{tag}_mlruns",
+            data_sha256=tag,
+            n_origins=2,
+            horizon=24,
+            step=24,
+            min_train_size=440,
+            origin_anchor_horizon=24,
+            lgbm_origin_stride=24,
+            lgbm_inner_val_hours=48,
+            include_auto_arima=False,
+            include_mstl=False,
+            include_chronos=True,
+            include_cqr=True,
+            experiment_name=f"pi-chronos-{tag}",
+        )
+
+    iv_clean = pd.read_csv(tmp_path / "clean_res" / "rte_h24_probabilistic_intervals.csv")
+    iv_corrupt = pd.read_csv(tmp_path / "corrupt_res" / "rte_h24_probabilistic_intervals.csv")
+    for m_name in ("chronos_bolt_small", "chronos_cqr"):
+        c0 = iv_clean[(iv_clean["origin_id"] == 0) & (iv_clean["model"] == m_name)].sort_values(
+            "step"
+        )
+        x0 = iv_corrupt[
+            (iv_corrupt["origin_id"] == 0) & (iv_corrupt["model"] == m_name)
+        ].sort_values("step")
+        assert not c0.empty
+        for col in ("y_pred", "y_lo_80", "y_hi_80"):
+            np.testing.assert_allclose(c0[col].to_numpy(), x0[col].to_numpy(), rtol=0.0, atol=0.0)

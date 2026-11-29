@@ -15,14 +15,15 @@ Evaluate classical baselines, statistical forecasting, gradient boosting, and a 
 - **Primary Metric — MASE:** Scaled per origin using the in-sample seasonal-naive ($m = 24$) MAE computed strictly on each origin's training window:
   $$\text{MASE}_k = \frac{\frac{1}{H}\sum_{h=1}^{H} |y_{t_k+h} - \hat{y}_{t_k+h}|}{\frac{1}{T_k - m}\sum_{t=m+1}^{T_k} |y_t - y_{t-m}|}$$
 - **Secondary Metrics:** RMSE and sMAPE, reported per origin, mean, median, and relative % improvement over Seasonal Naive ($m=24$) with IQR and min–max spread.
-- **Probabilistic Metrics (Phase 7):** Empirical 80% prediction interval coverage, mean interval width (MW), and pinball loss ($q = 0.10, q = 0.90$, and mean 80% PI pinball).
-- **Statistical Test:** Two-sided Diebold–Mariano test with Harvey–Leybourne–Newbold (1997) small-sample correction (`horizon=1` across non-overlapping origin MAEs) between each model and Seasonal Naive ($m=24$), and between the top two models. Non-significant differences ($p \ge 0.05$) are reported explicitly.
+- **Probabilistic Metrics (Phase 7):** Empirical 80% prediction interval coverage, mean interval width (MW), pinball loss ($q = 0.10, q = 0.90$, mean 80% PI pinball), and causal train-tail Split Conformalized Quantile Regression (`Split CQR`, $\alpha = 0.20$).
+- **Statistical Test:** Two-sided Diebold–Mariano test with Harvey–Leybourne–Newbold (1997) small-sample correction (`horizon=1` across non-overlapping origin MAEs) paired with Holm–Bonferroni step-down adjustment across the vs-baseline family.
+- **Systems Telemetry & Attribution:** Per-origin CPU wall-clock timing, `psutil` RSS memory, calendar regime slicing (`Weekday`, `Weekend`, `Holiday (FR)`), and fold-safe LightGBM inner-validation permutation importance.
 
 ## 5. Models
 1. **Baselines:** Persistence Naive ($\hat{y}_{t_k+h} = y_{t_k}$), Seasonal Naive ($m=24$), Seasonal Naive ($m=168$).
-2. **Statistical:** `AutoARIMA` (`statsforecast`, `season_length=24`, `max_p=2, max_q=2, max_P=1, max_Q=1, approximation=True`), refit from scratch per origin, with optional 80% parametric intervals.
-3. **Gradient Boosting:** `LightGBMDirectForecaster` (point regression and $q \in \{0.10, 0.50, 0.90\}$ quantile models with non-crossing sort), past-only origin lags/rolling statistics, causal target seasonal anchors ($\le t_k$), `Europe/Paris` calendar + `holidays.France()`, inner chronological hyperparameter tuning, and train-only `StandardScaler` isolation state.
-4. **Foundation Model (Zero-Shot):** `amazon/chronos-bolt-small` on CPU (`float32`, fixed context length `2048`, batch inference, no fine-tuning) producing 0.5 median point forecasts and 0.1/0.9 intervals, paired with an explicit pretraining-corpus contamination audit.
+2. **Statistical:** `AutoARIMA` (`statsforecast`, `season_length=24`, `max_p=2, max_q=2, max_P=1, max_Q=1, approximation=True`), and multi-seasonal `MSTL` (`season_length=[24, 168]` with non-seasonal `AutoETS` trend), both with 80% parametric/model intervals.
+3. **Gradient Boosting:** `LightGBMDirectForecaster` (`lightgbm_direct`, `lightgbm_quantile`, and train-tail Split-CQR `lightgbm_cqr`) using past-only lags/rolling stats, causal target seasonal anchors ($\le t_k$), `Europe/Paris` calendar + `holidays.France()`, inner chronological tuning, and train-only `StandardScaler`.
+4. **Foundation Model (Zero-Shot):** `amazon/chronos-bolt-small` on CPU (`float32`, fixed context length `2048`, batch inference, no fine-tuning) producing 0.5 median forecasts and 0.1/0.9 intervals, plus causal train-tail Split-CQR calibration (`chronos_cqr`) and an explicit corpus contamination audit.
 
 ## 6. What "Leakage" Means Per Model
 | Model | Failure Mode / Leakage Vector | Guardrail & Test |

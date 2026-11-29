@@ -161,6 +161,59 @@ def compute_interval_metrics(
     }
 
 
+def compute_cqr_nonconformity_qhat(
+    cal_true: np.ndarray,
+    cal_lo: np.ndarray,
+    cal_hi: np.ndarray,
+    alpha: float = 0.20,
+) -> float:
+    """Compute finite-sample Split CQR adjustment quantile from strictly past calibration errors."""
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    yt = np.asarray(cal_true, dtype=np.float64)
+    lo = np.asarray(cal_lo, dtype=np.float64)
+    hi = np.asarray(cal_hi, dtype=np.float64)
+    if not (yt.shape == lo.shape == hi.shape) or len(yt) == 0:
+        raise ValueError("Calibration arrays must be non-empty and have identical shapes.")
+
+    scores = np.maximum(lo - yt, yt - hi)
+    n_cal = len(scores)
+    level = min(float(np.ceil((n_cal + 1) * (1.0 - alpha)) / n_cal), 1.0)
+    return float(np.quantile(scores, level, method="higher"))
+
+
+def apply_split_conformal_cqr(
+    y_lo: np.ndarray,
+    y_hi: np.ndarray,
+    q_hat: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Adjust prediction intervals symmetrically by signed Split CQR margin `q_hat`."""
+    lo = np.asarray(y_lo, dtype=np.float64)
+    hi = np.asarray(y_hi, dtype=np.float64)
+    cal_lo = lo - q_hat
+    cal_hi = hi + q_hat
+    mid = 0.5 * (cal_lo + cal_hi)
+    # Guard against interval inversion when a strongly negative q_hat shrinks narrow bands
+    cal_lo = np.minimum(cal_lo, mid)
+    cal_hi = np.maximum(cal_hi, mid)
+    return cal_lo, cal_hi
+
+
+def holm_bonferroni_adjust(p_values: np.ndarray | list[float]) -> np.ndarray:
+    """Apply step-down Holm-Bonferroni multiple-testing correction to an array of p-values."""
+    p = np.asarray(p_values, dtype=np.float64)
+    m = len(p)
+    if m == 0:
+        return np.array([], dtype=np.float64)
+    order = np.argsort(p)
+    sorted_p = p[order]
+    factors = np.arange(m, 0, -1, dtype=np.float64)
+    adjusted_sorted = np.minimum(1.0, np.maximum.accumulate(sorted_p * factors))
+    adjusted = np.empty(m, dtype=np.float64)
+    adjusted[order] = adjusted_sorted
+    return adjusted
+
+
 def summarize_against_baseline(
     per_origin_df: pd.DataFrame,
     baseline_model: str = "seasonal_naive_24",
@@ -174,8 +227,12 @@ def summarize_against_baseline(
         raise ValueError(f"Baseline model '{baseline_model}' not found in per_origin_df.")
 
     merged = per_origin_df.merge(base, on="origin_id", how="inner")
-    merged["rel_improvement_pct"] = (
-        100.0 * (merged["_base_metric"] - merged[metric]) / merged["_base_metric"]
+    denom = merged["_base_metric"].to_numpy(dtype=np.float64)
+    val = merged[metric].to_numpy(dtype=np.float64)
+    merged["rel_improvement_pct"] = np.where(
+        denom == 0.0,
+        0.0,
+        100.0 * (denom - val) / np.where(denom == 0.0, 1.0, denom),
     )
 
     rows: list[dict[str, object]] = []

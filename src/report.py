@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import matplotlib
+import numpy as np
 import pandas as pd
 
 matplotlib.use("Agg")
@@ -26,6 +27,7 @@ def plot_forecasts_vs_actuals(
     models_to_plot = [
         ("seasonal_naive_24", "Seasonal Naive (m=24)", "#7f7f7f", "--"),
         ("auto_arima", "AutoARIMA", "#d95f02", "-."),
+        ("mstl", "MSTL (24h+168h)", "#e6ab02", ":"),
         ("lightgbm_direct", "LightGBM Direct", "#1b9e77", "-"),
         ("chronos_bolt_small", "Chronos-Bolt Small (0-shot)", "#7570b3", "-"),
     ]
@@ -34,7 +36,7 @@ def plot_forecasts_vs_actuals(
     steps = actual["step"].to_numpy()
     origin_ds = str(actual["origin_ds"].iloc[0])
 
-    fig, ax = plt.subplots(figsize=(10, 4.5))
+    fig, ax = plt.subplots(figsize=(10.5, 4.6))
     ax.plot(steps, actual["y_true"].to_numpy(), color="black", linewidth=2.2, label="Actual (MW)")
 
     for model_key, label, color, ls in models_to_plot:
@@ -67,6 +69,7 @@ def plot_mase_by_origin(per_origin_csv: Path, out_path: Path) -> None:
     models = [
         ("lightgbm_direct", "LightGBM Direct", "#1b9e77", "o"),
         ("chronos_bolt_small", "Chronos-Bolt Small", "#7570b3", "s"),
+        ("mstl", "MSTL (24h+168h)", "#e6ab02", "P"),
         ("seasonal_naive_24", "Seasonal Naive (m=24)", "#444444", "^"),
         ("auto_arima", "AutoARIMA", "#d95f02", "d"),
         ("seasonal_naive_168", "Seasonal Naive (m=168)", "#e7298a", "v"),
@@ -107,7 +110,7 @@ def plot_mase_bar(
     s24 = pd.read_csv(h24_summary_csv).sort_values("mase_mean")
     s168 = pd.read_csv(h168_summary_csv).sort_values("mase_mean")
 
-    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.6))
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 4.6))
     for ax, sdf, title in [
         (axes[0], s24, "RTE France H=24h (12 Origins)"),
         (axes[1], s168, "RTE France H=168h (12 Origins)"),
@@ -138,6 +141,100 @@ def plot_mase_bar(
                 va="bottom",
                 fontsize=8.5,
             )
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def plot_feature_importance(imp_csv: Path, out_path: Path, top_k: int = 12) -> None:
+    """Plot fold-safe permutation importance (mean MAE drop inside training validation tails)."""
+    df = pd.read_csv(imp_csv).head(top_k).iloc[::-1]
+    fig, ax = plt.subplots(figsize=(9.5, 4.6))
+    ax.barh(
+        df["feature"],
+        df["mean_mae_drop"],
+        xerr=df["std_mae_drop"],
+        color="#1b9e77",
+        alpha=0.88,
+        capsize=3,
+    )
+    ax.set_title(f"LightGBM H=24h: Top-{len(df)} Causal Inner-Validation Permutation Importances")
+    ax.set_xlabel("Mean MAE Degradation on Shuffled Feature (MW, train-tail only)")
+    ax.grid(axis="x", alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def plot_diagnostics(
+    regime_csv: Path,
+    horizon_csv: Path,
+    out_path: Path,
+    regime_title: str = "MAE by Calendar Regime",
+    horizon_title: str = "MAE by Lead Hour (H=24h)",
+) -> None:
+    """Plot calendar-regime error breakdown and horizon-decay curves."""
+    rdf = pd.read_csv(regime_csv)
+    hdf = pd.read_csv(horizon_csv)
+
+    models_order = [
+        m
+        for m in (
+            "lightgbm_direct",
+            "chronos_bolt_small",
+            "mstl",
+            "seasonal_naive_24",
+            "auto_arima",
+        )
+        if m in rdf["model"].unique()
+    ]
+    colors = {
+        "lightgbm_direct": "#1b9e77",
+        "chronos_bolt_small": "#7570b3",
+        "mstl": "#e6ab02",
+        "seasonal_naive_24": "#444444",
+        "auto_arima": "#d95f02",
+    }
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 4.5))
+    regimes = [r for r in ("Weekday", "Weekend", "Holiday (FR)") if r in rdf["regime"].unique()]
+    if not regimes:
+        regimes = sorted(rdf["regime"].unique().tolist())
+
+    x = np.arange(len(regimes), dtype=float)
+    width = 0.78 / max(1, len(models_order))
+    for idx, model in enumerate(models_order):
+        sub = rdf[rdf["model"] == model].set_index("regime")
+        vals = [float(sub.loc[r, "mae_mw"]) if r in sub.index else 0.0 for r in regimes]
+        offset = (idx - (len(models_order) - 1) / 2.0) * width
+        axes[0].bar(x + offset, vals, width=width, label=model, color=colors.get(model, "#2b5c8f"))
+
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(regimes)
+    axes[0].set_ylabel("Mean Absolute Error (MW)")
+    axes[0].set_title(regime_title)
+    axes[0].grid(axis="y", alpha=0.25)
+    axes[0].legend(loc="upper left", fontsize=8, frameon=True)
+
+    for model in models_order:
+        sub = hdf[hdf["model"] == model].sort_values("bucket")
+        if sub.empty:
+            continue
+        axes[1].plot(
+            sub["bucket"].to_numpy(),
+            sub["mae_mw"].to_numpy(),
+            marker="o",
+            markersize=3.5,
+            linewidth=1.6,
+            color=colors.get(model, "#2b5c8f"),
+            label=model,
+        )
+    axes[1].set_xlabel("Horizon Step / Bucket")
+    axes[1].set_ylabel("Mean Absolute Error (MW)")
+    axes[1].set_title(horizon_title)
+    axes[1].grid(alpha=0.25)
+    axes[1].legend(loc="upper left", fontsize=8, frameon=True)
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=150)
@@ -195,10 +292,15 @@ def write_summary_markdown(results_dir: Path) -> Path:
         )
     lines.append("")
     for _, r in dm24.iterrows():
+        holm_str = (
+            f", Holm p-value `{r['p_value_holm']:.6f}` (sig_holm=`{r['significant_holm_0_05']}`)"
+            if "p_value_holm" in r and pd.notna(r["p_value_holm"])
+            else ""
+        )
         lines.append(
             f"- DM-HLN `{r['comparison']}` (`results/rte_h24_dm_tests.csv`): "
             f"stat `{r['dm_hln_stat']:.4f}`, p-value `{r['p_value']:.6f}`, "
-            f"significant_0_05=`{r['significant_0_05']}`."
+            f"significant_0_05=`{r['significant_0_05']}`{holm_str}."
         )
 
     lines.extend(
@@ -219,10 +321,15 @@ def write_summary_markdown(results_dir: Path) -> Path:
         )
     lines.append("")
     for _, r in dm168.iterrows():
+        holm_str = (
+            f", Holm p-value `{r['p_value_holm']:.6f}` (sig_holm=`{r['significant_holm_0_05']}`)"
+            if "p_value_holm" in r and pd.notna(r["p_value_holm"])
+            else ""
+        )
         lines.append(
             f"- DM-HLN `{r['comparison']}` (`results/rte_h168_dm_tests.csv`): "
             f"stat `{r['dm_hln_stat']:.4f}`, p-value `{r['p_value']:.6f}`, "
-            f"significant_0_05=`{r['significant_0_05']}`."
+            f"significant_0_05=`{r['significant_0_05']}`{holm_str}."
         )
 
     lines.extend(
@@ -239,10 +346,15 @@ def write_summary_markdown(results_dir: Path) -> Path:
             f"sMAPE mean `{r['smape_mean']:.4f}%`."
         )
     for _, r in dm_m4.iterrows():
+        holm_str = (
+            f", Holm p-value `{r['p_value_holm']:.6f}` (sig_holm=`{r['significant_holm_0_05']}`)"
+            if "p_value_holm" in r and pd.notna(r["p_value_holm"])
+            else ""
+        )
         lines.append(
             f"- DM-HLN `{r['comparison']}` (`results/m4_h24_dm_tests.csv`): "
             f"stat `{r['dm_hln_stat']:.4f}`, p-value `{r['p_value']:.6f}`, "
-            f"significant_0_05=`{r['significant_0_05']}`."
+            f"significant_0_05=`{r['significant_0_05']}`{holm_str}."
         )
 
     lines.extend(
@@ -277,20 +389,68 @@ def write_summary_markdown(results_dir: Path) -> Path:
         prob_df = pd.read_csv(prob_path)
         lines.extend(
             [
-                "## 7. Probabilistic Evaluation — 80% Prediction Intervals "
+                "## 7. Probabilistic Evaluation — 80% Prediction Intervals & Causal Split CQR "
                 "(`results/rte_h24_probabilistic_summary.csv`)",
             ]
         )
         for _, r in prob_df.iterrows():
+            qhat_str = (
+                f", mean cqr_qhat `{r['cqr_qhat_mean_mw']:.2f}` MW"
+                if "cqr_qhat_mean_mw" in r and pd.notna(r["cqr_qhat_mean_mw"])
+                else ""
+            )
             lines.append(
                 f"- `{r['model']}` (`n={int(r['n_origins'])}`): coverage_80 mean "
                 f"`{r['coverage_80_mean'] * 100.0:.2f}%` "
                 f"(median `{r['coverage_80_median'] * 100.0:.2f}%`), "
-                f"mean width `{r['mean_width_80_mw']:.2f}` MW, "
+                f"mean width `{r['mean_width_80_mw']:.2f}` MW{qhat_str}, "
                 f"pinball_q10 `{r['pinball_q10_mean']:.2f}`, "
                 f"pinball_q90 `{r['pinball_q90_mean']:.2f}`, "
                 f"pinball_mean_80 `{r['pinball_mean_80']:.2f}`."
             )
+        lines.append("")
+
+    tel24_path = results_dir / "rte_h24_telemetry.csv"
+    if tel24_path.exists():
+        tel24 = pd.read_csv(tel24_path)
+        lines.append("## 8. CPU Telemetry & Error Diagnostics")
+        for _, r in tel24.iterrows():
+            lines.append(
+                f"- H=24h telemetry `{r['model']}` (`results/rte_h24_telemetry.csv`): "
+                f"mean `{r['mean_seconds_per_eval']:.4f}s` / eval "
+                f"(p95 `{r['p95_seconds_per_eval']:.4f}s`, total `{r['total_seconds']:.2f}s`), "
+                f"peak RSS `{r['peak_rss_mb']:.1f}` MB ({r['execution_mode']})."
+            )
+        tel168_path = results_dir / "rte_h168_telemetry.csv"
+        if tel168_path.exists():
+            tel168 = pd.read_csv(tel168_path)
+            for _, r in tel168.iterrows():
+                lines.append(
+                    f"- H=168h telemetry `{r['model']}` (`results/rte_h168_telemetry.csv`): "
+                    f"mean `{r['mean_seconds_per_eval']:.4f}s` / eval "
+                    f"(p95 `{r['p95_seconds_per_eval']:.4f}s`, total `{r['total_seconds']:.2f}s`)."
+                )
+        reg168_path = results_dir / "rte_h168_error_by_regime.csv"
+        if reg168_path.exists():
+            reg168 = pd.read_csv(reg168_path)
+            lines.append("")
+            for _, r in reg168.iterrows():
+                lines.append(
+                    f"- H=168h regime (`results/rte_h168_error_by_regime.csv`): "
+                    f"`{r['regime']}` | `{r['model']}` (`n={int(r['n_hours'])}h`) -> "
+                    f"MAE `{r['mae_mw']:.2f}` MW, RMSE `{r['rmse_mw']:.2f}` MW."
+                )
+        imp24_path = results_dir / "rte_h24_lgbm_inner_importance.csv"
+        if imp24_path.exists():
+            imp24 = pd.read_csv(imp24_path).head(8)
+            lines.append("")
+            for _, r in imp24.iterrows():
+                lines.append(
+                    f"- LightGBM H=24h train-tail permutation importance "
+                    f"(`results/rte_h24_lgbm_inner_importance.csv`): "
+                    f"`{r['feature']}` -> mean MAE drop `{r['mean_mae_drop']:.2f}` MW "
+                    f"(std `{r['std_mae_drop']:.2f}` MW)."
+                )
         lines.append("")
 
     out_path = results_dir / "SUMMARY.md"
@@ -314,4 +474,28 @@ def generate_all_reports(results_dir: Path) -> None:
         results_dir / "rte_h168_summary.csv",
         results_dir / "plot_mase_bar.png",
     )
+    imp_csv = results_dir / "rte_h24_lgbm_inner_importance.csv"
+    if imp_csv.exists():
+        plot_feature_importance(imp_csv, results_dir / "plot_feature_importance.png")
+
+    reg168 = results_dir / "rte_h168_error_by_regime.csv"
+    reg24 = results_dir / "rte_h24_error_by_regime.csv"
+    h24_step = results_dir / "rte_h24_error_by_horizon.csv"
+    if reg168.exists() and h24_step.exists():
+        plot_diagnostics(
+            reg168,
+            h24_step,
+            results_dir / "plot_diagnostics.png",
+            regime_title="RTE H=168h: MAE by Calendar Regime",
+            horizon_title="RTE H=24h: MAE by Lead Hour",
+        )
+    elif reg24.exists() and h24_step.exists():
+        plot_diagnostics(
+            reg24,
+            h24_step,
+            results_dir / "plot_diagnostics.png",
+            regime_title="RTE H=24h: MAE by Calendar Regime",
+            horizon_title="RTE H=24h: MAE by Lead Hour",
+        )
+
     write_summary_markdown(results_dir)

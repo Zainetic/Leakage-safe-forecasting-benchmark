@@ -24,6 +24,9 @@ leakage-demo:
 probabilistic:
     {{python}} -m scripts.run_probabilistic
 
+diagnostics:
+    {{python}} -m scripts.run_diagnostics
+
 print:
     {{python}} -m scripts.print_results
 

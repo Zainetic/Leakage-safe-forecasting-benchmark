@@ -12,6 +12,7 @@ from src.models import (
     ChronosBoltZeroShotForecaster,
     LightGBMDirectForecaster,
     predict_auto_arima,
+    predict_mstl,
     predict_naive,
     predict_seasonal_naive,
 )
@@ -70,6 +71,28 @@ def test_auto_arima_runs_on_short_hourly_series() -> None:
     out = predict_auto_arima(df, horizon=24, season_length=24)
     assert out.y_pred.shape == (24,)
     assert np.isfinite(out.y_pred).all()
+
+
+def test_mstl_multi_seasonal_runs_and_returns_intervals() -> None:
+    """MSTL fits dual 24h+168h seasonal periods and outputs finite 80% intervals."""
+    df = make_synthetic_hourly(450)
+    out = predict_mstl(df, horizon=24, season_lengths=(24, 168), include_80_intervals=True)
+    assert out.y_pred.shape == (24,)
+    assert out.metadata["season_lengths"] == [24, 168]
+    assert out.y_lo_80 is not None and out.y_hi_80 is not None
+    assert np.isfinite(out.y_pred).all()
+    assert np.all(out.y_lo_80 <= out.y_pred) and np.all(out.y_pred <= out.y_hi_80)
+
+
+def test_lightgbm_cqr_returns_calibrated_non_crossing_intervals() -> None:
+    """Split-CQR LightGBM produces non-crossing intervals and finite nonconformity quantile."""
+    df = make_synthetic_hourly(650, noise_std=150.0)
+    model = LightGBMDirectForecaster(horizon=24, seed=42, origin_stride=12, inner_val_hours=48)
+    out = model.fit_and_predict_quantiles_cqr(df, cal_windows=4)
+    assert out.model_name == "lightgbm_cqr"
+    assert out.y_lo_80 is not None and out.y_hi_80 is not None
+    assert np.isfinite(out.metadata["cqr_qhat"])
+    assert np.all(out.y_lo_80 <= out.y_pred) and np.all(out.y_pred <= out.y_hi_80)
 
 
 @pytest.mark.chronos

@@ -45,6 +45,7 @@ def test_end_to_end_benchmark_future_perturbation_invariance(tmp_path: Path) -> 
         lgbm_origin_stride=12,
         lgbm_inner_val_hours=72,
         include_auto_arima=True,
+        include_mstl=True,
         include_chronos=False,
         experiment_name="leakage-e2e-clean",
     )
@@ -61,6 +62,7 @@ def test_end_to_end_benchmark_future_perturbation_invariance(tmp_path: Path) -> 
         lgbm_origin_stride=12,
         lgbm_inner_val_hours=72,
         include_auto_arima=True,
+        include_mstl=True,
         include_chronos=False,
         experiment_name="leakage-e2e-corrupt",
     )
@@ -75,6 +77,7 @@ def test_end_to_end_benchmark_future_perturbation_invariance(tmp_path: Path) -> 
         "seasonal_naive_24",
         "seasonal_naive_168",
         "auto_arima",
+        "mstl",
         "lightgbm_direct",
     }
     np.testing.assert_array_equal(
@@ -123,6 +126,7 @@ def test_end_to_end_chronos_future_perturbation_invariance(tmp_path: Path) -> No
             lgbm_origin_stride=24,
             lgbm_inner_val_hours=72,
             include_auto_arima=False,
+            include_mstl=False,
             include_chronos=True,
             experiment_name=f"chronos-e2e-{tag}",
         )

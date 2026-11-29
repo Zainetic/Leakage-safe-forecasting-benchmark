@@ -7,9 +7,12 @@ import pandas as pd
 import pytest
 
 from src.validation import (
+    apply_split_conformal_cqr,
+    compute_cqr_nonconformity_qhat,
     compute_metrics,
     diebold_mariano_hln,
     generate_walk_forward_splits,
+    holm_bonferroni_adjust,
     seasonal_naive_insample_mae,
     summarize_against_baseline,
 )
@@ -97,3 +100,25 @@ def test_diebold_mariano_hln_behavior() -> None:
     res_const = diebold_mariano_hln(base_loss - 0.5, base_loss, horizon=1)
     assert res_const["p_value"] == 0.0
     assert res_const["significant_0_05"] is True
+
+
+def test_holm_bonferroni_adjust_stepdown_monotonicity() -> None:
+    """Holm-Bonferroni preserves original order and enforces monotone step-down caps."""
+    adj = holm_bonferroni_adjust([0.01, 0.04, 0.03, 0.50])
+    np.testing.assert_allclose(adj, [0.04, 0.09, 0.09, 0.50])
+
+
+def test_cqr_nonconformity_and_non_crossing_adjustment() -> None:
+    """Split CQR expands intervals on misses, shrinks on slack, and prevents crossings."""
+    y_cal = np.array([10.0, 20.0, 30.0, 40.0])
+    lo_cal = np.array([12.0, 18.0, 28.0, 38.0])  # miss below at index 0 -> score +2.0
+    hi_cal = np.array([15.0, 22.0, 32.0, 37.0])  # miss above at index 3 -> score +3.0
+    q_hat = compute_cqr_nonconformity_qhat(y_cal, lo_cal, hi_cal, alpha=0.20)
+    assert q_hat == pytest.approx(3.0)
+    cal_lo, cal_hi = apply_split_conformal_cqr(np.array([20.0]), np.array([25.0]), q_hat)
+    assert cal_lo[0] == pytest.approx(17.0)
+    assert cal_hi[0] == pytest.approx(28.0)
+
+    # Strong negative q_hat must clamp at midpoint rather than inverting bounds
+    tight_lo, tight_hi = apply_split_conformal_cqr(np.array([20.0]), np.array([22.0]), -5.0)
+    assert np.all(tight_lo <= tight_hi)

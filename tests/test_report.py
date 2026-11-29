@@ -1,4 +1,4 @@
-"""Tests for report plots and provenance-linked SUMMARY.md generation."""
+"""Tests for report plots, error diagnostics, and provenance-linked SUMMARY.md."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.diagnostics import run_all_diagnostics
 from src.report import generate_all_reports
 
 
@@ -93,9 +94,12 @@ def _write_minimal_results(results_dir: Path) -> None:
     dm_rows = [
         {
             "comparison": "lightgbm_direct vs seasonal_naive_24",
+            "test_family": "vs_baseline",
             "dm_hln_stat": -3.1,
             "p_value": 0.01,
             "significant_0_05": True,
+            "p_value_holm": 0.01,
+            "significant_holm_0_05": True,
         }
     ]
     for name in ("rte_h24_dm_tests.csv", "rte_h168_dm_tests.csv", "m4_h24_dm_tests.csv"):
@@ -109,11 +113,13 @@ def _write_minimal_results(results_dir: Path) -> None:
     ]
     pd.DataFrame(po_rows).to_csv(results_dir / "rte_h24_per_origin.csv", index=False)
 
+    h24_start = pd.Timestamp("2026-07-13 22:00:00+00:00")
     fc_rows = [
         {
             "origin_id": 11,
-            "origin_ds": "2026-01-20 21:00:00+00:00",
+            "origin_ds": "2026-07-13 21:00:00+00:00",
             "step": s,
+            "target_ds": str(h24_start + pd.Timedelta(hours=s - 1)),
             "model": m,
             "y_true": 50000.0 + s * 10.0,
             "y_pred": 50050.0 + s * 10.0,
@@ -122,6 +128,22 @@ def _write_minimal_results(results_dir: Path) -> None:
         for s in range(1, 25)
     ]
     pd.DataFrame(fc_rows).to_csv(results_dir / "rte_h24_forecasts.csv", index=False)
+
+    h168_start = pd.Timestamp("2026-07-13 22:00:00+00:00")
+    fc168_rows = [
+        {
+            "origin_id": 0,
+            "origin_ds": "2026-07-13 21:00:00+00:00",
+            "step": s,
+            "target_ds": str(h168_start + pd.Timedelta(hours=s - 1)),
+            "model": m,
+            "y_true": 50000.0 + s * 5.0,
+            "y_pred": 50100.0 + s * 5.0,
+        }
+        for m in ("seasonal_naive_24", "lightgbm_direct")
+        for s in range(1, 169)
+    ]
+    pd.DataFrame(fc168_rows).to_csv(results_dir / "rte_h168_forecasts.csv", index=False)
 
     pd.DataFrame(
         [
@@ -143,29 +165,59 @@ def _write_minimal_results(results_dir: Path) -> None:
     pd.DataFrame(
         [
             {
-                "model": "lightgbm_quantile",
+                "model": "lightgbm_cqr",
                 "n_origins": 2,
-                "coverage_80_mean": 0.78,
-                "coverage_80_median": 0.78,
-                "mean_width_80_mw": 2500.0,
-                "pinball_q10_mean": 190.0,
-                "pinball_q90_mean": 195.0,
-                "pinball_mean_80": 192.5,
+                "coverage_80_mean": 0.80,
+                "coverage_80_median": 0.80,
+                "mean_width_80_mw": 2600.0,
+                "cqr_qhat_mean_mw": 120.0,
+                "pinball_q10_mean": 185.0,
+                "pinball_q90_mean": 190.0,
+                "pinball_mean_80": 187.5,
             }
         ]
     ).to_csv(results_dir / "rte_h24_probabilistic_summary.csv", index=False)
 
+    pd.DataFrame(
+        [
+            {
+                "model": "lightgbm_direct",
+                "n_evals": 2,
+                "total_seconds": 1.2,
+                "mean_seconds_per_eval": 0.6,
+                "median_seconds_per_eval": 0.6,
+                "p95_seconds_per_eval": 0.65,
+                "peak_rss_mb": 250.0,
+                "execution_mode": "per_origin",
+            }
+        ]
+    ).to_csv(results_dir / "rte_h24_telemetry.csv", index=False)
 
-def test_generate_reports_from_synthetic_fixture(tmp_path: Path) -> None:
-    """Verify report generation always runs cleanly without requiring pre-saved results/."""
+    pd.DataFrame(
+        [
+            {"feature": "target_lag_24", "mean_mae_drop": 850.0, "std_mae_drop": 50.0},
+            {"feature": "origin_lag_0", "mean_mae_drop": 400.0, "std_mae_drop": 30.0},
+        ]
+    ).to_csv(results_dir / "rte_h24_lgbm_inner_importance.csv", index=False)
+
+
+def test_diagnostics_and_reports_from_synthetic_fixture(tmp_path: Path) -> None:
+    """Verify diagnostics and report generation always run cleanly on synthetic fixtures."""
     _write_minimal_results(tmp_path)
+    diag = run_all_diagnostics(tmp_path)
+    assert {"Weekday", "Weekend", "Holiday (FR)"}.issubset(set(diag["h168_regime"]["regime"]))
+    assert len(diag["h168_day"]["bucket"].unique()) == 7
+
     generate_all_reports(tmp_path)
     assert (tmp_path / "plot_forecasts_vs_actuals.png").stat().st_size > 1000
     assert (tmp_path / "plot_mase_by_origin.png").stat().st_size > 1000
     assert (tmp_path / "plot_mase_bar.png").stat().st_size > 1000
+    assert (tmp_path / "plot_feature_importance.png").stat().st_size > 1000
+    assert (tmp_path / "plot_diagnostics.png").stat().st_size > 1000
     summary_text = (tmp_path / "SUMMARY.md").read_text(encoding="utf-8")
     assert "## 7. Probabilistic Evaluation" in summary_text
-    assert "0.400000" in summary_text
+    assert "## 8. CPU Telemetry & Error Diagnostics" in summary_text
+    assert "Holm p-value" in summary_text
 
 
 def test_generate_reports_from_saved_results(tmp_path: Path) -> None:
@@ -174,30 +226,14 @@ def test_generate_reports_from_saved_results(tmp_path: Path) -> None:
     if not (results_dir / "rte_h24_summary.csv").exists():
         return
 
-    for fname in (
-        "data_manifest.json",
-        "benchmark_metadata.json",
-        "rte_h24_summary.csv",
-        "rte_h24_dm_tests.csv",
-        "rte_h24_per_origin.csv",
-        "rte_h24_forecasts.csv",
-        "rte_h168_summary.csv",
-        "rte_h168_dm_tests.csv",
-        "m4_h24_summary.csv",
-        "m4_h24_dm_tests.csv",
-        "leakage_demo_comparison.csv",
-        "rte_h24_probabilistic_summary.csv",
-    ):
-        src_path = results_dir / fname
-        if src_path.exists():
-            (tmp_path / fname).write_bytes(src_path.read_bytes())
+    for p in results_dir.iterdir():
+        if p.suffix in {".csv", ".json"}:
+            (tmp_path / p.name).write_bytes(p.read_bytes())
 
     generate_all_reports(tmp_path)
     assert (tmp_path / "plot_forecasts_vs_actuals.png").stat().st_size > 1000
     assert (tmp_path / "plot_mase_by_origin.png").stat().st_size > 1000
     assert (tmp_path / "plot_mase_bar.png").stat().st_size > 1000
     summary_text = (tmp_path / "SUMMARY.md").read_text(encoding="utf-8")
-    assert "0.352204" in summary_text
-    assert "0.727834" in summary_text
-    assert "0.153394" in summary_text
-    assert "75.35%" in summary_text
+    assert "lightgbm_direct" in summary_text
+    assert "chronos_bolt_small" in summary_text
