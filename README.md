@@ -1,6 +1,8 @@
 # Leakage-Safe Time-Series Forecasting Benchmark
 
-A reproducible, strictly causal walk-forward time-series forecasting benchmark comparing classical baselines, `AutoARIMA`, `LightGBM` (direct multi-horizon), and zero-shot `amazon/chronos-bolt-small` on hourly French national electricity consumption, backed by automated adversarial leakage tests, local MLflow tracking, and an intentionally broken leakage negative control.
+[![CI](https://github.com/Zainetic/Leakage-safe-forecasting-benchmark/actions/workflows/ci.yml/badge.svg)](https://github.com/Zainetic/Leakage-safe-forecasting-benchmark/actions/workflows/ci.yml)
+
+A reproducible, strictly causal walk-forward time-series forecasting benchmark comparing classical baselines, `AutoARIMA`, multi-seasonal `MSTL`, `LightGBM` (direct multi-horizon + Split CQR quantiles), and zero-shot `amazon/chronos-bolt-small` (+ Split CQR) on hourly French national electricity consumption, backed by end-to-end adversarial leakage tests, Holm–Bonferroni statistical testing, CPU/memory telemetry, local MLflow tracking, and an intentionally broken leakage negative control.
 
 ---
 
@@ -189,7 +191,29 @@ Per the `amazon/chronos-bolt-small` Hugging Face model card (released `2024-11-2
 
 ---
 
-## 8. How to Reproduce in 3 Commands
+## 8. Repository Structure
+
+```text
+├── .github/workflows/ci.yml   # Cross-platform CI (ruff + offline/Chronos leakage tests)
+├── docs/DESIGN.md             # Benchmark architecture, metrics & leakage threat model
+├── src/
+│   ├── data.py                # ODRÉ RTE & M4 ingestion, DST/causal forward-fill, SHA-256 check
+│   ├── features.py            # Strictly causal origin lags, rolling stats & Paris calendar/holidays
+│   ├── models.py              # Baselines, AutoARIMA, MSTL, LightGBM Direct/CQR, Chronos-Bolt
+│   ├── validation.py          # Walk-forward splits, train-only MASE, DM-HLN, Holm & Split CQR
+│   ├── benchmark.py           # Point benchmark runner, CPU/RSS telemetry & MLflow logging
+│   ├── probabilistic.py       # Phase 7 80% prediction intervals & causal Split CQR calibration
+│   ├── diagnostics.py         # Calendar-regime & horizon-step error slicing
+│   ├── leakage_demo.py        # Intentionally broken negative-control leakage pipelines
+│   └── report.py              # Plot generation & provenance-linked results/SUMMARY.md
+├── scripts/                   # CLI entrypoints wired to justfile / Makefile targets
+├── tests/                     # Unit, report & end-to-end adversarial leakage test suite
+└── results/                   # Saved CSV/JSON outputs, SUMMARY.md & publication plots
+```
+
+---
+
+## 9. How to Reproduce in 3 Commands
 
 Requires Python `3.12.14` (cross-platform pinned dependencies in [requirements.txt](requirements.txt) / [pyproject.toml](pyproject.toml)) and `just` (with `Makefile` for Unix environments and GitHub Actions CI in `.github/workflows/ci.yml`):
 
