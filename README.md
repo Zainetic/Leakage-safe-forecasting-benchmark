@@ -18,8 +18,9 @@ All provenance metadata is stored in [results/data_manifest.json](results/data_m
 
 ### Primary Dataset: RTE éCO2mix France National Consumption (Hourly)
 - **Source**: RTE éCO2mix via the public ODRÉ Explore v2.1 API (no API key), dataset `eco2mix-national-cons-def`.
-- **Exact Query URL**:
+- **Snapshot Query URL** (recorded in manifest):
   `https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/eco2mix-national-cons-def/exports/csv?select=date_heure%2Cdate%2Cheure%2Cconsommation%2Cnature&where=date_heure+%3E%3D+%272024-01-01T00%3A00%3A00Z%27&order_by=date_heure+asc`
+- **Reproducibility Pin**: `src/data.py` pins `end_utc='2026-08-31T21:00:00Z'` by default (`--latest` refreshes newer RTE data, `just verify-data` checks local SHA-256 integrity against the manifest).
 - **Snapshot Timestamp (UTC)**: `2026-11-28T21:25:43.146449+00:00` (`6,498,291` bytes, HTTP `200`).
 - **Raw CSV SHA-256**: `a6c4c4d4bdee8089ff8c426f37e5e24cfc72d24dc16131dd77e1b4cbd6a7fe45`
 - **DST & Causal Cleaning Audit** (`src/data.py`):
@@ -132,11 +133,11 @@ Source: [results/rte_h24_probabilistic_summary.csv](results/rte_h24_probabilisti
 
 ## 5. Leakage Tests & Deliberate Leakage Demo
 
-### Automated Guardrails (`tests/test_leakage.py`)
-- **Future-perturbation invariance**: randomizing `y` after `origin_idx` produces bit-identical predictions for every model (`naive`, `seasonal_naive_24`, `seasonal_naive_168`, `auto_arima`, `lightgbm_direct`, `chronos_bolt_small`).
+### Automated Guardrails (`tests/test_leakage.py`, `tests/test_probabilistic.py`)
+- **End-to-end future-perturbation invariance**: passes full, un-sliced clean vs. post-Origin-0 corrupted DataFrames (`y` replaced with `1e6`–`9e6`) directly into `run_rte_benchmark()` and `run_probabilistic_benchmark()`, asserting bit-identical Origin 0 predictions, quantile intervals, and `mase_scale` across all models (`naive`, `seasonal_naive_24`, `seasonal_naive_168`, `auto_arima`, `lightgbm_direct`, `lightgbm_quantile`, `chronos_bolt_small`).
 - **Feature-timestamp recomputation**: every feature row at timestamp $t$ matches recomputation from truncated prefix $\le t$ only.
 - **Chronological split check**: `train_max_ds < test_min_ds` and disjoint timestamp sets across all splits and saved CSVs.
-- **Scaler isolation check**: `LightGBMDirectForecaster.scaler_` matches a training-only `StandardScaler` and is invariant to `1e9` test perturbations.
+- **Scaler isolation check**: `LightGBMDirectForecaster.scaler_` matches a training-only `StandardScaler` fit.
 
 ### Deliberate Leakage Demo (`just leakage-demo`)
 > **WARNING: The variants marked `(BROKEN)` below are intentionally wrong and included for illustration only. Do NOT use them.**
@@ -174,15 +175,17 @@ Per the `amazon/chronos-bolt-small` Hugging Face model card (released `2024-11-2
 
 ## 8. How to Reproduce in 3 Commands
 
-Requires Python `3.12.14` (pinned in [requirements.txt](requirements.txt)) and `just` (installed in `.venv`; `Makefile` is also provided for Unix environments with `make`):
+Requires Python `3.12.14` (cross-platform pinned dependencies in [requirements.txt](requirements.txt) / [pyproject.toml](pyproject.toml)) and `just` (with `Makefile` for Unix environments and GitHub Actions CI in `.github/workflows/ci.yml`):
 
 ```powershell
-# 1. Download & causally clean RTE France + M4 Hourly (writes data/ & results/data_manifest.json)
+# 1. Download & causally clean the pinned RTE France snapshot + M4 Hourly (writes data/ & results/data_manifest.json)
 .venv\Scripts\just.exe data
 
-# 2. Run walk-forward benchmarks & log parent/child runs to mlruns/
-.venv\Scripts\just.exe bench
+# 2. Run walk-forward point & probabilistic benchmarks (logs parent/child runs to mlruns/)
+.venv\Scripts\just.exe bench; .venv\Scripts\just.exe probabilistic
 
-# 3. Run leakage tests, negative-control demo, and regenerate plots + SUMMARY.md
-.venv\Scripts\just.exe test; .venv\Scripts\just.exe leakage-demo; .venv\Scripts\just.exe report
+# 3. Run lint, formatting & leakage tests, run leakage demo, regenerate plots/SUMMARY.md & print tables
+.venv\Scripts\just.exe test; .venv\Scripts\just.exe leakage-demo; .venv\Scripts\just.exe report; .venv\Scripts\just.exe print
 ```
+
+*(On Linux/macOS after `uv venv && uv pip install -r requirements.txt`, invoke `just data`, `just bench && just probabilistic`, and `just test && just leakage-demo && just report && just print`.)*

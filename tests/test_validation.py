@@ -25,9 +25,7 @@ def test_walk_forward_splits_non_overlapping_and_causal() -> None:
             "y": np.arange(n, dtype=float),
         }
     )
-    splits = generate_walk_forward_splits(
-        df, n_origins=8, horizon=24, step=24, min_train_size=200
-    )
+    splits = generate_walk_forward_splits(df, n_origins=8, horizon=24, step=24, min_train_size=200)
     assert len(splits) == 8
     for i, sp in enumerate(splits):
         assert sp.train_start_idx == 0

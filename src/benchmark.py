@@ -55,9 +55,7 @@ def _compute_dm_table(
     for model in summary_df["model"].tolist():
         if model == baseline_model:
             continue
-        res = diebold_mariano_hln(
-            pivot[model].to_numpy(dtype=np.float64), base_loss, horizon=1
-        )
+        res = diebold_mariano_hln(pivot[model].to_numpy(dtype=np.float64), base_loss, horizon=1)
         rows.append({"comparison": f"{model} vs {baseline_model}", **res})
 
     non_base = [m for m in summary_df["model"].tolist() if m not in {"naive"}]
@@ -73,7 +71,8 @@ def _compute_dm_table(
     return pd.DataFrame(rows)
 
 
-def _configure_mlflow(mlruns_dir: Path, experiment_name: str) -> None:
+def configure_mlflow(mlruns_dir: Path, experiment_name: str) -> None:
+    """Configure local MLflow file tracking URI and active experiment cleanly."""
     os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
     os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
     mlruns_dir.mkdir(parents=True, exist_ok=True)
@@ -94,6 +93,8 @@ def _log_horizon_to_mlflow(
     results_dir: Path,
     prefix: str,
     extra_params: dict[str, Any] | None = None,
+    child_extra_metrics: dict[str, dict[int, dict[str, float]]] | None = None,
+    child_extra_params: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Log one parent benchmark run and child model runs to MLflow."""
     per_origin_path = results_dir / f"{prefix}_per_origin.csv"
@@ -141,14 +142,20 @@ def _log_horizon_to_mlflow(
                 )
                 for _, orow in m_df.iterrows():
                     step = int(orow["origin_id"])
-                    mlflow.log_metrics(
-                        {
-                            "origin_mase": float(orow["mase"]),
-                            "origin_rmse": float(orow["rmse"]),
-                            "origin_smape": float(orow["smape"]),
-                        },
-                        step=step,
-                    )
+                    step_metrics = {
+                        "origin_mase": float(orow["mase"]),
+                        "origin_rmse": float(orow["rmse"]),
+                        "origin_smape": float(orow["smape"]),
+                    }
+                    if (
+                        child_extra_metrics
+                        and model_name in child_extra_metrics
+                        and step in child_extra_metrics[model_name]
+                    ):
+                        step_metrics.update(child_extra_metrics[model_name][step])
+                    mlflow.log_metrics(step_metrics, step=step)
+                if child_extra_params and model_name in child_extra_params:
+                    mlflow.log_params(child_extra_params[model_name])
                 child_metrics: dict[str, float] = {
                     "mase_mean": float(srow["mase_mean"]),
                     "mase_median": float(srow["mase_median"]),
@@ -163,9 +170,7 @@ def _log_horizon_to_mlflow(
                     child_metrics["dm_hln_stat_vs_snaive24"] = float(
                         dm_match["dm_hln_stat"].iloc[0]
                     )
-                    child_metrics["dm_hln_pvalue_vs_snaive24"] = float(
-                        dm_match["p_value"].iloc[0]
-                    )
+                    child_metrics["dm_hln_pvalue_vs_snaive24"] = float(dm_match["p_value"].iloc[0])
                 mlflow.log_metrics(child_metrics)
                 mlflow.log_artifact(str(m_fc_path))
             m_fc_path.unlink(missing_ok=True)
@@ -201,7 +206,7 @@ def run_rte_benchmark(
         min_train_size=min_train_size,
     )
 
-    _configure_mlflow(mlruns_dir, experiment_name)
+    configure_mlflow(mlruns_dir, experiment_name)
     results_dir.mkdir(parents=True, exist_ok=True)
 
     # Precompute origin-invariant models once at `max_h` per origin, then slice `[:h]`.
@@ -240,6 +245,8 @@ def run_rte_benchmark(
     for h in horizons:
         per_origin_rows: list[dict[str, object]] = []
         forecast_rows: list[dict[str, object]] = []
+        lgbm_origin_metrics: dict[int, dict[str, float]] = {}
+        lgbm_best_params: dict[str, str] = {}
 
         for sp in base_splits:
             train_df = df.iloc[: sp.train_end_idx].reset_index(drop=True)
@@ -255,7 +262,16 @@ def run_rte_benchmark(
                 origin_stride=effective_stride,
                 inner_val_hours=lgbm_inner_val_hours,
             )
-            origin_preds["lightgbm_direct"] = lgbm.fit_and_predict(train_df).y_pred
+            lgbm_out = lgbm.fit_and_predict(train_df)
+            origin_preds["lightgbm_direct"] = lgbm_out.y_pred
+            if "inner_val_mae" in lgbm_out.metadata:
+                lgbm_origin_metrics[sp.origin_id] = {
+                    "origin_inner_val_mae": float(lgbm_out.metadata["inner_val_mae"])
+                }
+            if "best_params" in lgbm_out.metadata:
+                lgbm_best_params[f"origin_{sp.origin_id}_best_params"] = json.dumps(
+                    lgbm_out.metadata["best_params"], sort_keys=True
+                )
 
             for model_name in MODEL_ORDER:
                 if model_name not in origin_preds:
@@ -310,6 +326,8 @@ def run_rte_benchmark(
                 "chronos_model_id": CHRONOS_MODEL_ID if include_chronos else "disabled",
                 "chronos_context_length": chronos_context_length,
             },
+            child_extra_metrics={"lightgbm_direct": lgbm_origin_metrics},
+            child_extra_params={"lightgbm_direct": lgbm_best_params},
         )
         outputs["horizons"][str(h)] = {
             "mlflow_run_id": run_id,
@@ -337,7 +355,7 @@ def run_m4_crosscheck(
     Explicitly treated as an in-domain sanity check (not zero-shot) because M4 Hourly
     is in the Chronos pretraining benchmark suite.
     """
-    _configure_mlflow(mlruns_dir, experiment_name)
+    configure_mlflow(mlruns_dir, experiment_name)
     results_dir.mkdir(parents=True, exist_ok=True)
 
     series_ids = sorted(m4_df["unique_id"].unique().tolist())

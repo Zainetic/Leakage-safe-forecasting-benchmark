@@ -227,6 +227,8 @@ def diebold_mariano_hln(
         raise ValueError("Need at least 3 observations for Diebold-Mariano test.")
     if horizon < 1:
         raise ValueError("horizon must be >= 1.")
+    if horizon >= t_len:
+        raise ValueError(f"horizon ({horizon}) must be strictly less than n_obs ({t_len}).")
 
     d = a - b
     mean_d = float(np.mean(d))

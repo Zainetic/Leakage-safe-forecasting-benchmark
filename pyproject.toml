@@ -31,7 +31,10 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q"
+addopts = "-q --strict-markers"
+markers = [
+    "chronos: tests requiring amazon/chronos-bolt-small model weights from Hugging Face Hub",
+]
 
 [tool.ruff]
 target-version = "py312"
@@ -42,4 +45,4 @@ src = ["src", "scripts", "tests"]
 select = ["E", "F", "I", "W", "UP", "B"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["src", "scripts"]
+known-first-party = ["src", "scripts", "tests"]

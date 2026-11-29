@@ -7,100 +7,145 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.preprocessing import StandardScaler
 
+from src.benchmark import run_rte_benchmark
 from src.features import build_causal_timestamp_features, build_direct_horizon_matrix
-from src.models import (
-    ChronosBoltZeroShotForecaster,
-    LightGBMDirectForecaster,
-    predict_auto_arima,
-    predict_naive,
-    predict_seasonal_naive,
-)
+from src.leakage_demo import run_leakage_demo
+from src.models import LightGBMDirectForecaster
 from src.validation import generate_walk_forward_splits
+from tests.conftest import make_synthetic_hourly
 
 
-def _make_series(n: int = 750, seed: int = 7) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    t = np.arange(n, dtype=np.float64)
-    y = (
-        50000.0
-        + 7000.0 * np.sin(2.0 * np.pi * t / 24.0)
-        + 2000.0 * np.cos(2.0 * np.pi * t / 168.0)
-        + rng.normal(0.0, 200.0, size=n)
+def test_end_to_end_benchmark_future_perturbation_invariance(tmp_path: Path) -> None:
+    """Corrupting y after Origin 0 inside run_rte_benchmark must leave Origin 0 bit-identical."""
+    df_clean = make_synthetic_hourly(n=560, seed=11, noise_std=200.0)
+    splits = generate_walk_forward_splits(
+        df_clean, n_origins=3, horizon=24, step=24, min_train_size=400
     )
-    return pd.DataFrame(
-        {
-            "unique_id": "FR_load",
-            "ds": pd.date_range("2026-01-01", periods=n, freq="1h", tz="UTC"),
-            "y": y,
-        }
-    )
+    origin0_train_end = splits[0].train_end_idx
 
-
-def test_future_perturbation_invariance_all_models() -> None:
-    """Corrupting y after forecast origin must produce bit-identical forecasts for all models."""
-    horizon = 24
-    origin_idx = 650
-    df_clean = _make_series(n=750, seed=11)
     df_corrupt = df_clean.copy()
     rng = np.random.default_rng(999)
-    df_corrupt.loc[origin_idx:, "y"] = rng.uniform(1e6, 9e6, size=len(df_corrupt) - origin_idx)
+    # Deliberately corrupt BOTH Origin 0's test labels and all subsequent future rows
+    df_corrupt.loc[origin0_train_end:, "y"] = rng.uniform(
+        1e6, 9e6, size=len(df_corrupt) - origin0_train_end
+    )
 
-    train_clean = df_clean.iloc[:origin_idx].reset_index(drop=True)
-    train_corrupt = df_corrupt.iloc[:origin_idx].reset_index(drop=True)
-    y_tr_clean = train_clean["y"].to_numpy()
-    y_tr_corrupt = train_corrupt["y"].to_numpy()
+    run_rte_benchmark(
+        df=df_clean,
+        results_dir=tmp_path / "clean_res",
+        mlruns_dir=tmp_path / "clean_mlruns",
+        data_sha256="clean",
+        n_origins=3,
+        step=24,
+        horizons=(24,),
+        seed=42,
+        min_train_size=400,
+        lgbm_origin_stride=12,
+        lgbm_inner_val_hours=72,
+        include_auto_arima=True,
+        include_chronos=False,
+        experiment_name="leakage-e2e-clean",
+    )
+    run_rte_benchmark(
+        df=df_corrupt,
+        results_dir=tmp_path / "corrupt_res",
+        mlruns_dir=tmp_path / "corrupt_mlruns",
+        data_sha256="corrupt",
+        n_origins=3,
+        step=24,
+        horizons=(24,),
+        seed=42,
+        min_train_size=400,
+        lgbm_origin_stride=12,
+        lgbm_inner_val_hours=72,
+        include_auto_arima=True,
+        include_chronos=False,
+        experiment_name="leakage-e2e-corrupt",
+    )
 
-    # Baselines
+    fc_clean = pd.read_csv(tmp_path / "clean_res" / "rte_h24_forecasts.csv")
+    fc_corrupt = pd.read_csv(tmp_path / "corrupt_res" / "rte_h24_forecasts.csv")
+    o0_clean = fc_clean[fc_clean["origin_id"] == 0].sort_values(["model", "step"])
+    o0_corrupt = fc_corrupt[fc_corrupt["origin_id"] == 0].sort_values(["model", "step"])
+
+    assert set(o0_clean["model"]) == {
+        "naive",
+        "seasonal_naive_24",
+        "seasonal_naive_168",
+        "auto_arima",
+        "lightgbm_direct",
+    }
     np.testing.assert_array_equal(
-        predict_naive(y_tr_clean, horizon).y_pred,
-        predict_naive(y_tr_corrupt, horizon).y_pred,
-    )
-    np.testing.assert_array_equal(
-        predict_seasonal_naive(y_tr_clean, horizon, 24).y_pred,
-        predict_seasonal_naive(y_tr_corrupt, horizon, 24).y_pred,
-    )
-    np.testing.assert_array_equal(
-        predict_seasonal_naive(y_tr_clean, horizon, 168).y_pred,
-        predict_seasonal_naive(y_tr_corrupt, horizon, 168).y_pred,
+        o0_clean["y_pred"].to_numpy(),
+        o0_corrupt["y_pred"].to_numpy(),
     )
 
-    # AutoARIMA
+    # Also verify Origin 0 in-sample MASE scale is invariant to post-origin corruption
+    po_clean = pd.read_csv(tmp_path / "clean_res" / "rte_h24_per_origin.csv")
+    po_corrupt = pd.read_csv(tmp_path / "corrupt_res" / "rte_h24_per_origin.csv")
+    s0_clean = po_clean[po_clean["origin_id"] == 0].sort_values("model")
+    s0_corrupt = po_corrupt[po_corrupt["origin_id"] == 0].sort_values("model")
     np.testing.assert_array_equal(
-        predict_auto_arima(train_clean, horizon=horizon, season_length=24).y_pred,
-        predict_auto_arima(train_corrupt, horizon=horizon, season_length=24).y_pred,
+        s0_clean["mase_scale"].to_numpy(),
+        s0_corrupt["mase_scale"].to_numpy(),
     )
 
-    # LightGBM Direct (both feature matrix and forecasts)
-    origin_arr = np.array([origin_idx - 1], dtype=np.int64)
-    x_clean, _, _ = build_direct_horizon_matrix(
-        train_clean, horizon=horizon, origin_indices=origin_arr, include_targets=False
-    )
-    x_corrupt, _, _ = build_direct_horizon_matrix(
-        train_corrupt, horizon=horizon, origin_indices=origin_arr, include_targets=False
-    )
-    pd.testing.assert_frame_equal(x_clean, x_corrupt)
 
-    lgbm_a = LightGBMDirectForecaster(
-        horizon=horizon, seed=42, origin_stride=12, inner_val_hours=72
+@pytest.mark.chronos
+def test_end_to_end_chronos_future_perturbation_invariance(tmp_path: Path) -> None:
+    """Corrupting y after Origin 0 inside run_rte_benchmark leaves Chronos Origin 0 invariant."""
+    df_clean = make_synthetic_hourly(n=560, seed=13, noise_std=200.0)
+    splits = generate_walk_forward_splits(
+        df_clean, n_origins=3, horizon=24, step=24, min_train_size=400
     )
-    lgbm_b = LightGBMDirectForecaster(
-        horizon=horizon, seed=42, origin_stride=12, inner_val_hours=72
-    )
-    np.testing.assert_array_equal(
-        lgbm_a.fit_and_predict(train_clean).y_pred,
-        lgbm_b.fit_and_predict(train_corrupt).y_pred,
+    origin0_train_end = splits[0].train_end_idx
+
+    df_corrupt = df_clean.copy()
+    rng = np.random.default_rng(777)
+    df_corrupt.loc[origin0_train_end:, "y"] = rng.uniform(
+        1e6, 9e6, size=len(df_corrupt) - origin0_train_end
     )
 
-    # Chronos-Bolt zero-shot
-    chronos = ChronosBoltZeroShotForecaster(context_length=512, batch_size=2)
-    out_pair = chronos.predict_batch([y_tr_clean, y_tr_corrupt], horizon=horizon)
-    np.testing.assert_allclose(out_pair[0].y_pred, out_pair[1].y_pred, rtol=0.0, atol=0.0)
+    for tag, frame in (("clean", df_clean), ("corrupt", df_corrupt)):
+        run_rte_benchmark(
+            df=frame,
+            results_dir=tmp_path / f"{tag}_res",
+            mlruns_dir=tmp_path / f"{tag}_mlruns",
+            data_sha256=tag,
+            n_origins=3,
+            step=24,
+            horizons=(24,),
+            seed=42,
+            chronos_context_length=256,
+            min_train_size=400,
+            lgbm_origin_stride=24,
+            lgbm_inner_val_hours=72,
+            include_auto_arima=False,
+            include_chronos=True,
+            experiment_name=f"chronos-e2e-{tag}",
+        )
+
+    fc_clean = pd.read_csv(tmp_path / "clean_res" / "rte_h24_forecasts.csv")
+    fc_corrupt = pd.read_csv(tmp_path / "corrupt_res" / "rte_h24_forecasts.csv")
+    c0_clean = fc_clean[
+        (fc_clean["origin_id"] == 0) & (fc_clean["model"] == "chronos_bolt_small")
+    ].sort_values("step")
+    c0_corrupt = fc_corrupt[
+        (fc_corrupt["origin_id"] == 0) & (fc_corrupt["model"] == "chronos_bolt_small")
+    ].sort_values("step")
+    np.testing.assert_allclose(
+        c0_clean["y_pred"].to_numpy(),
+        c0_corrupt["y_pred"].to_numpy(),
+        rtol=0.0,
+        atol=0.0,
+    )
 
 
 def test_feature_timestamp_recomputation_strictly_past() -> None:
     """Every engineered feature at time t must match recomputation from prefix <= t only."""
-    df = _make_series(n=400, seed=21)
+    df = make_synthetic_hourly(n=400, seed=21, noise_std=200.0)
     full_causal = build_causal_timestamp_features(df)
 
     for cutoff in (180, 225, 310, 399):
@@ -127,7 +172,7 @@ def test_feature_timestamp_recomputation_strictly_past() -> None:
 
 def test_splits_have_zero_overlap_and_strict_ordering() -> None:
     """All walk-forward splits must enforce train_max < test_min with zero timestamp overlap."""
-    df = _make_series(n=12000, seed=3)
+    df = make_synthetic_hourly(n=12000, seed=3, noise_std=200.0)
     splits = generate_walk_forward_splits(
         df, n_origins=12, horizon=168, step=336, min_train_size=24 * 300
     )
@@ -145,14 +190,12 @@ def test_splits_have_zero_overlap_and_strict_ordering() -> None:
 
 
 def test_scaler_statistics_come_from_training_window_only() -> None:
-    """LightGBM StandardScaler stats must depend strictly on train_df, never test data."""
-    df = _make_series(n=800, seed=5)
+    """LightGBM StandardScaler stats must match strictly train-window fit."""
+    df = make_synthetic_hourly(n=800, seed=5, noise_std=200.0)
     split_idx = 700
     train_df = df.iloc[:split_idx].reset_index(drop=True)
 
-    m_clean = LightGBMDirectForecaster(
-        horizon=24, seed=42, origin_stride=12, inner_val_hours=72
-    )
+    m_clean = LightGBMDirectForecaster(horizon=24, seed=42, origin_stride=12, inner_val_hours=72)
     m_clean.fit_and_predict(train_df)
     assert m_clean.scaler_ is not None
     assert m_clean.scaler_fit_max_ds_ == train_df["ds"].iloc[-1]
@@ -162,25 +205,41 @@ def test_scaler_statistics_come_from_training_window_only() -> None:
     x_train_only, _, _ = build_direct_horizon_matrix(
         train_df, horizon=24, origin_indices=origins, include_targets=True
     )
-    from sklearn.preprocessing import StandardScaler
-
     expected_scaler = StandardScaler().fit(x_train_only.to_numpy(dtype=np.float64))
-    np.testing.assert_allclose(
-        m_clean.scaler_.mean_, expected_scaler.mean_, rtol=1e-12, atol=1e-12
-    )
+    np.testing.assert_allclose(m_clean.scaler_.mean_, expected_scaler.mean_, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(
         m_clean.scaler_.scale_, expected_scaler.scale_, rtol=1e-12, atol=1e-12
     )
     assert float(expected_scaler.mean_.max()) < 1e6
 
-    # Confirm test perturbation cannot shift scaler_ stats
-    df_perturbed = df.copy()
-    df_perturbed.loc[split_idx:, "y"] = 1e9
-    m_pert = LightGBMDirectForecaster(
-        horizon=24, seed=42, origin_stride=12, inner_val_hours=72
+
+def test_leakage_demo_negative_controls_flatter_error(tmp_path: Path) -> None:
+    """Verify intentional leaky controls flatter MASE on autocorrelated series."""
+    df = make_synthetic_hourly(n=900, seed=19, noise_std=0.0)
+    # Add realistic autocorrelated AR(1) demand regime shifts that future-peeking features exploit
+    rng = np.random.default_rng(19)
+    ar = np.zeros(len(df), dtype=np.float64)
+    for i in range(1, len(df)):
+        ar[i] = 0.96 * ar[i - 1] + rng.normal(0.0, 500.0)
+    df["y"] = df["y"] + ar
+
+    comp = run_leakage_demo(
+        df=df,
+        results_dir=tmp_path / "results",
+        mlruns_dir=tmp_path / "mlruns",
+        n_origins=3,
+        horizon=24,
+        step=24,
+        seed=42,
+        min_train_size=600,
+        origin_anchor_horizon=24,
     )
-    m_pert.fit_and_predict(df_perturbed.iloc[:split_idx].reset_index(drop=True))
-    assert m_pert.scaler_ is not None
-    np.testing.assert_array_equal(m_clean.scaler_.mean_, m_pert.scaler_.mean_)
-    np.testing.assert_array_equal(m_clean.scaler_.scale_, m_pert.scaler_.scale_)
-    assert m_pert.scaler_.mean_.max() == pytest.approx(expected_scaler.mean_.max())
+    assert (tmp_path / "results" / "leakage_demo_comparison.csv").exists()
+    assert (tmp_path / "results" / "leakage_demo_comparison.png").exists()
+    assert set(comp["variant"]) == {
+        "clean_walk_forward_lgbm",
+        "leaky_kfold_global_scaler (BROKEN)",
+        "leaky_future_features_global_scaler (BROKEN)",
+    }
+    leaky_feat = comp[comp["variant"] == "leaky_future_features_global_scaler (BROKEN)"].iloc[0]
+    assert leaky_feat["apparent_mase_reduction_vs_clean_pct"] > 0.0

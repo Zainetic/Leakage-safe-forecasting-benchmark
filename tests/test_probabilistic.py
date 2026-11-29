@@ -1,4 +1,4 @@
-"""Tests for Phase 7 prediction intervals, pinball loss, coverage, and causality."""
+"""Tests for Phase 7 prediction intervals, pinball loss, coverage, and end-to-end causality."""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ import pytest
 
 from src.models import LightGBMDirectForecaster, predict_auto_arima
 from src.probabilistic import run_probabilistic_benchmark
-from src.validation import compute_interval_metrics, pinball_loss
+from src.validation import compute_interval_metrics, generate_walk_forward_splits, pinball_loss
+from tests.conftest import make_synthetic_hourly
 
 
 def test_pinball_and_coverage_metrics() -> None:
@@ -25,56 +26,53 @@ def test_pinball_and_coverage_metrics() -> None:
     assert m["pinball_q90"] == pytest.approx(pinball_loss(y_true, hi, 0.90))
 
 
-def test_quantile_models_future_perturbation_invariance(tmp_path: Path) -> None:
-    """Corrupting future values must not alter AutoARIMA or LightGBM 80% intervals."""
-    n = 650
-    t = np.arange(n, dtype=np.float64)
-    df = pd.DataFrame(
-        {
-            "unique_id": "FR_load",
-            "ds": pd.date_range("2026-01-01", periods=n, freq="1h", tz="UTC"),
-            "y": 50000.0 + 5000.0 * np.sin(2.0 * np.pi * t / 24.0),
-        }
+def test_quantile_models_non_crossing_and_end_to_end_perturbation(tmp_path: Path) -> None:
+    """Corrupting y after Origin 0 inside run_probabilistic_benchmark keeps Origin 0 invariant."""
+    df_clean = make_synthetic_hourly(n=520, seed=31, noise_std=150.0)
+    splits = generate_walk_forward_splits(
+        df_clean, n_origins=2, horizon=24, step=24, min_train_size=400
     )
-    origin_idx = 600
-    df_corrupt = df.copy()
-    df_corrupt.loc[origin_idx:, "y"] = 999999.0
+    origin0_train_end = splits[0].train_end_idx
 
-    tr_a = df.iloc[:origin_idx].reset_index(drop=True)
-    tr_b = df_corrupt.iloc[:origin_idx].reset_index(drop=True)
+    df_corrupt = df_clean.copy()
+    df_corrupt.loc[origin0_train_end:, "y"] = 999999.0
 
-    a1 = predict_auto_arima(tr_a, horizon=24, season_length=24, include_80_intervals=True)
-    a2 = predict_auto_arima(tr_b, horizon=24, season_length=24, include_80_intervals=True)
-    assert a1.y_lo_80 is not None and a2.y_lo_80 is not None
-    np.testing.assert_array_equal(a1.y_lo_80, a2.y_lo_80)
-    np.testing.assert_array_equal(a1.y_hi_80, a2.y_hi_80)
+    # Unit check on direct AutoARIMA & LightGBM quantile output constraints
+    tr = df_clean.iloc[:origin0_train_end].reset_index(drop=True)
+    a1 = predict_auto_arima(tr, horizon=24, season_length=24, include_80_intervals=True)
+    assert a1.y_lo_80 is not None and a1.y_hi_80 is not None
+    assert np.all(a1.y_lo_80 <= a1.y_hi_80)
 
     l1 = LightGBMDirectForecaster(
         horizon=24, seed=42, origin_stride=12, inner_val_hours=72
-    ).fit_and_predict_quantiles(tr_a)
-    l2 = LightGBMDirectForecaster(
-        horizon=24, seed=42, origin_stride=12, inner_val_hours=72
-    ).fit_and_predict_quantiles(tr_b)
+    ).fit_and_predict_quantiles(tr)
     assert l1.y_lo_80 is not None and l1.y_hi_80 is not None
-    np.testing.assert_array_equal(l1.y_lo_80, l2.y_lo_80)
-    np.testing.assert_array_equal(l1.y_hi_80, l2.y_hi_80)
     assert np.all(l1.y_lo_80 <= l1.y_pred) and np.all(l1.y_pred <= l1.y_hi_80)
 
-    # End-to-end probabilistic runner smoke check
-    summary = run_probabilistic_benchmark(
-        df=df,
-        results_dir=tmp_path / "results",
-        mlruns_dir=tmp_path / "mlruns",
-        data_sha256="test",
-        n_origins=2,
-        horizon=24,
-        step=24,
-        min_train_size=400,
-        lgbm_origin_stride=24,
-        lgbm_inner_val_hours=48,
-        include_auto_arima=False,
-        include_chronos=False,
-        experiment_name="pi-test",
-    )
-    assert len(summary) == 1
-    assert (tmp_path / "results" / "plot_intervals_origin11.png").exists()
+    # End-to-end probabilistic pipeline on un-sliced full DataFrames
+    for tag, frame in (("clean", df_clean), ("corrupt", df_corrupt)):
+        run_probabilistic_benchmark(
+            df=frame,
+            results_dir=tmp_path / f"{tag}_res",
+            mlruns_dir=tmp_path / f"{tag}_mlruns",
+            data_sha256=tag,
+            n_origins=2,
+            horizon=24,
+            step=24,
+            min_train_size=400,
+            origin_anchor_horizon=24,
+            lgbm_origin_stride=24,
+            lgbm_inner_val_hours=72,
+            include_auto_arima=True,
+            include_chronos=False,
+            experiment_name=f"pi-{tag}",
+        )
+
+    assert (tmp_path / "clean_res" / "plot_intervals_origin1.png").exists()
+    iv_clean = pd.read_csv(tmp_path / "clean_res" / "rte_h24_probabilistic_intervals.csv")
+    iv_corrupt = pd.read_csv(tmp_path / "corrupt_res" / "rte_h24_probabilistic_intervals.csv")
+    c0 = iv_clean[iv_clean["origin_id"] == 0].sort_values(["model", "step"])
+    x0 = iv_corrupt[iv_corrupt["origin_id"] == 0].sort_values(["model", "step"])
+    assert set(c0["model"]) == {"auto_arima", "lightgbm_quantile"}
+    for col in ("y_pred", "y_lo_80", "y_hi_80"):
+        np.testing.assert_array_equal(c0[col].to_numpy(), x0[col].to_numpy())

@@ -126,9 +126,7 @@ def build_direct_horizon_matrix(
 
     lag168_src = target_idx - 168
     lag168_valid = (h_rep <= 168) & (lag168_src >= 0)
-    target_lag_168 = np.where(
-        lag168_valid, y_vals[np.clip(lag168_src, 0, len(y_vals) - 1)], np.nan
-    )
+    target_lag_168 = np.where(lag168_valid, y_vals[np.clip(lag168_src, 0, len(y_vals) - 1)], np.nan)
 
     repeated_state["horizon_h"] = h_rep.astype(np.int16)
     repeated_state["target_lag_24"] = target_lag_24

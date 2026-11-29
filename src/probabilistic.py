@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import matplotlib
@@ -10,6 +9,7 @@ import mlflow
 import numpy as np
 import pandas as pd
 
+from src.benchmark import configure_mlflow
 from src.data import sha256_file
 from src.models import (
     CHRONOS_CONTEXT_LENGTH,
@@ -33,6 +33,7 @@ def run_probabilistic_benchmark(
     step: int = 336,
     seed: int = 42,
     min_train_size: int = 24 * 365,
+    origin_anchor_horizon: int = 168,
     lgbm_origin_stride: int = 6,
     lgbm_inner_val_hours: int = 14 * 24,
     include_auto_arima: bool = True,
@@ -42,7 +43,11 @@ def run_probabilistic_benchmark(
     """Evaluate 80% prediction intervals across expanding-window walk-forward origins."""
     results_dir.mkdir(parents=True, exist_ok=True)
     splits = generate_walk_forward_splits(
-        df, n_origins=n_origins, horizon=168, step=step, min_train_size=min_train_size
+        df,
+        n_origins=n_origins,
+        horizon=max(horizon, origin_anchor_horizon),
+        step=step,
+        min_train_size=min_train_size,
     )
 
     chronos_outputs = None
@@ -129,11 +134,11 @@ def run_probabilistic_benchmark(
     summary_df.to_csv(summary_csv, index=False)
     intervals_df.to_csv(intervals_csv, index=False)
 
-    # Plot Origin 11 80% prediction intervals
-    plot_path = results_dir / "plot_intervals_origin11.png"
-    target_origin = 11 if 11 in intervals_df["origin_id"].unique() else int(
-        intervals_df["origin_id"].max()
+    # Plot 80% prediction intervals for target origin (Origin 11 on full 12-origin runs)
+    target_origin = (
+        11 if 11 in intervals_df["origin_id"].unique() else int(intervals_df["origin_id"].max())
     )
+    plot_path = results_dir / f"plot_intervals_origin{target_origin}.png"
     sub_plot = intervals_df[intervals_df["origin_id"] == target_origin]
     models = sub_plot["model"].unique().tolist()
     fig, axes = plt.subplots(1, len(models), figsize=(4.5 * len(models), 4.0), sharey=True)
@@ -163,12 +168,7 @@ def run_probabilistic_benchmark(
     fig.savefig(plot_path, dpi=150)
     plt.close(fig)
 
-    # Log to MLflow
-    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
-    os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
-    mlruns_dir.mkdir(parents=True, exist_ok=True)
-    mlflow.set_tracking_uri(mlruns_dir.resolve().as_uri())
-    mlflow.set_experiment(experiment_name)
+    configure_mlflow(mlruns_dir, experiment_name)
     with mlflow.start_run(run_name=f"rte_france_h{horizon}_probabilistic"):
         mlflow.log_params(
             {

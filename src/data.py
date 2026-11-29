@@ -18,6 +18,7 @@ RTE_EXPORT_URL = (
     f"{RTE_DATASET_ID}/exports/csv"
 )
 DEFAULT_RTE_START_UTC = "2024-01-01T00:00:00Z"
+DEFAULT_RTE_END_UTC = "2026-08-31T21:00:00Z"
 
 
 def sha256_file(path: Path) -> str:
@@ -32,13 +33,17 @@ def sha256_file(path: Path) -> str:
 def download_rte_eco2mix(
     raw_path: Path,
     start_utc: str = DEFAULT_RTE_START_UTC,
+    end_utc: str | None = DEFAULT_RTE_END_UTC,
     timeout: int = 120,
 ) -> dict[str, object]:
     """Download RTE eco2mix consolidated/final data from ODRÉ Explore v2.1 API."""
     raw_path.parent.mkdir(parents=True, exist_ok=True)
+    where_clause = f"date_heure >= '{start_utc}'"
+    if end_utc is not None:
+        where_clause = f"{where_clause} AND date_heure <= '{end_utc}'"
     params = {
         "select": "date_heure,date,heure,consommation,nature",
-        "where": f"date_heure >= '{start_utc}'",
+        "where": where_clause,
         "order_by": "date_heure asc",
     }
     response = requests.get(RTE_EXPORT_URL, params=params, timeout=timeout)
@@ -50,6 +55,7 @@ def download_rte_eco2mix(
         "base_url": RTE_EXPORT_URL,
         "request_url": response.url,
         "query_params": params,
+        "end_utc_filter": end_utc,
         "downloaded_at_utc": datetime.now(UTC).isoformat(),
         "http_status": response.status_code,
         "raw_file": str(raw_path),
@@ -204,3 +210,34 @@ def save_manifest(manifest: dict[str, object], path: Path) -> None:
     """Write dataset manifest JSON with deterministic formatting."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(manifest, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+
+
+def verify_manifest_checksums(root: Path, manifest_path: Path | None = None) -> dict[str, str]:
+    """Verify saved RTE raw/processed and M4 processed SHA-256 checksums against manifest."""
+    m_path = manifest_path or (root / "results" / "data_manifest.json")
+    manifest = json.loads(m_path.read_text(encoding="utf-8"))
+    checks = [
+        (
+            root / "data" / "raw" / "rte_eco2mix_cons_def.csv",
+            manifest["primary_rte_eco2mix"]["download"]["raw_sha256"],
+        ),
+        (
+            root / "data" / "processed" / "rte_france_hourly.parquet",
+            manifest["primary_rte_eco2mix"]["cleaning"]["processed_sha256"],
+        ),
+        (
+            root / "data" / "processed" / "m4_hourly_100.parquet",
+            manifest["secondary_m4_hourly"]["processed_sha256"],
+        ),
+    ]
+    verified: dict[str, str] = {}
+    for file_path, expected in checks:
+        if not file_path.exists():
+            raise FileNotFoundError(f"Missing dataset artifact for checksum check: {file_path}")
+        actual = sha256_file(file_path)
+        if actual != expected:
+            raise ValueError(
+                f"SHA-256 mismatch for {file_path.name}: expected {expected}, got {actual}"
+            )
+        verified[str(file_path)] = actual
+    return verified

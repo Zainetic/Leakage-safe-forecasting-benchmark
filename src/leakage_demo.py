@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import lightgbm as lgb
@@ -13,6 +12,7 @@ import pandas as pd
 from sklearn.model_selection import KFold
 from sklearn.preprocessing import StandardScaler
 
+from src.benchmark import configure_mlflow
 from src.features import build_direct_horizon_matrix
 from src.models import LightGBMDirectForecaster
 from src.validation import compute_metrics, generate_walk_forward_splits
@@ -63,11 +63,17 @@ def run_leakage_demo(
     horizon: int = 24,
     step: int = 336,
     seed: int = 42,
+    min_train_size: int = 24 * 365,
+    origin_anchor_horizon: int = 168,
 ) -> pd.DataFrame:
     """Compare clean walk-forward LightGBM against two intentionally broken leaky variants."""
     results_dir.mkdir(parents=True, exist_ok=True)
     splits = generate_walk_forward_splits(
-        df, n_origins=n_origins, horizon=168, step=step, min_train_size=24 * 365
+        df,
+        n_origins=n_origins,
+        horizon=max(horizon, origin_anchor_horizon),
+        step=step,
+        min_train_size=min_train_size,
     )
 
     # 1. Clean baseline (load saved results if exact match, else compute)
@@ -201,12 +207,7 @@ def run_leakage_demo(
     fig.savefig(plot_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
-    # Log to MLflow with explicit tag so it cannot be confused with clean runs
-    os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
-    os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
-    mlruns_dir.mkdir(parents=True, exist_ok=True)
-    mlflow.set_tracking_uri(mlruns_dir.resolve().as_uri())
-    mlflow.set_experiment("leakage-demo-broken-controls")
+    configure_mlflow(mlruns_dir, "leakage-demo-broken-controls")
     with mlflow.start_run(run_name="leakage_demo_comparison"):
         mlflow.set_tag("intentionally_broken", "true")
         for _, row in comp_df.iterrows():

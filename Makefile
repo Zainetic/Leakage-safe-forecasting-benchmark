@@ -1,11 +1,22 @@
-PYTHON ?= .venv/Scripts/python.exe
-RUFF ?= .venv/Scripts/ruff.exe
-PYTEST ?= .venv/Scripts/pytest.exe
+ifeq ($(OS),Windows_NT)
+	VENV_BIN := .venv/Scripts
+	EXE := .exe
+else
+	VENV_BIN := .venv/bin
+	EXE :=
+endif
 
-.PHONY: data bench leakage-demo probabilistic test report
+PYTHON ?= $(VENV_BIN)/python$(EXE)
+RUFF ?= $(VENV_BIN)/ruff$(EXE)
+PYTEST ?= $(VENV_BIN)/pytest$(EXE)
+
+.PHONY: data verify-data bench leakage-demo probabilistic print test test-fast report
 
 data:
 	$(PYTHON) -m scripts.download_data
+
+verify-data:
+	$(PYTHON) -m scripts.download_data --verify-manifest
 
 bench:
 	$(PYTHON) -m scripts.run_benchmark
@@ -16,9 +27,18 @@ leakage-demo:
 probabilistic:
 	$(PYTHON) -m scripts.run_probabilistic
 
+print:
+	$(PYTHON) -m scripts.print_results
+
 test:
 	$(RUFF) check src scripts tests
+	$(RUFF) format --check src scripts tests
 	$(PYTEST)
+
+test-fast:
+	$(RUFF) check src scripts tests
+	$(RUFF) format --check src scripts tests
+	$(PYTEST) -m "not chronos"
 
 report:
 	$(PYTHON) -m scripts.generate_report

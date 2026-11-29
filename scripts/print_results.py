@@ -66,6 +66,16 @@ def main() -> None:
             print(f"\n=== {title}: DIEBOLD-MARIANO (HLN) ===")
             print(pd.read_csv(dm_file).to_string(index=False))
 
+    prob_file = results_dir / "rte_h24_probabilistic_summary.csv"
+    if prob_file.exists():
+        print("\n=== RTE France H=24h: 80% PREDICTION INTERVALS ===")
+        print(pd.read_csv(prob_file).to_string(index=False))
+
+    leak_file = results_dir / "leakage_demo_comparison.csv"
+    if leak_file.exists():
+        print("\n=== DELIBERATE LEAKAGE DEMO (INTENTIONALLY BROKEN CONTROLS) ===")
+        print(pd.read_csv(leak_file).to_string(index=False))
+
 
 if __name__ == "__main__":
     main()

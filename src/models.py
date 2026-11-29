@@ -23,8 +23,7 @@ CHRONOS_CONTAMINATION_AUDIT: dict[str, object] = {
     "model_id": CHRONOS_MODEL_ID,
     "huggingface_release_date": "2024-11-26",
     "paper": (
-        "Chronos: Learning the Language of Time Series "
-        "(Ansari et al., TMLR 2024, arXiv:2403.07815)"
+        "Chronos: Learning the Language of Time Series (Ansari et al., TMLR 2024, arXiv:2403.07815)"
     ),
     "documented_context_length": CHRONOS_CONTEXT_LENGTH,
     "documented_native_prediction_length": 64,
@@ -147,13 +146,20 @@ class LightGBMDirectForecaster:
             )
         return np.arange(min_origin, max_origin + 1, self.origin_stride, dtype=np.int64)
 
-    def fit_and_predict(
+    def _tune_and_prepare(
         self,
         train_df: pd.DataFrame,
-        ds_col: str = "ds",
-        y_col: str = "y",
-    ) -> ForecastOutput:
-        """Tune via inner chronological split inside `train_df`, refit, and predict."""
+        objective: str,
+        ds_col: str,
+        y_col: str,
+        alpha: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any], float]:
+        """Tune strictly on an inner chronological tail split and build train-only scaled arrays.
+
+        Note: tree splits do not require feature scaling, but fitting `StandardScaler`
+        strictly on training origins enforces and exposes explicit scaler-isolation state
+        (`scaler_`, `scaler_fit_max_ds_`) verified by adversarial leakage tests.
+        """
         df = train_df.reset_index(drop=True)
         n_train = len(df)
         val_len = min(self.inner_val_hours, max(self.horizon + 24, n_train // 6))
@@ -165,8 +171,12 @@ class LightGBMDirectForecaster:
         inner_train_df = df.iloc[:split_idx].reset_index(drop=True)
         inner_train_origins = self._select_training_origins(self.min_history, len(inner_train_df))
         x_itr, y_itr, _ = build_direct_horizon_matrix(
-            inner_train_df, self.horizon, inner_train_origins, include_targets=True,
-            ds_col=ds_col, y_col=y_col,
+            inner_train_df,
+            self.horizon,
+            inner_train_origins,
+            include_targets=True,
+            ds_col=ds_col,
+            y_col=y_col,
         )
 
         # Validation origins lie within [split_idx, n_train - horizon)
@@ -179,23 +189,25 @@ class LightGBMDirectForecaster:
             df, self.horizon, inner_val_origins, include_targets=True, ds_col=ds_col, y_col=y_col
         )
 
-        # Fit inner scaler strictly on inner_train
         inner_scaler = StandardScaler()
         x_itr_scaled = inner_scaler.fit_transform(x_itr.to_numpy(dtype=np.float64))
         x_ival_scaled = inner_scaler.transform(x_ival.to_numpy(dtype=np.float64))
 
         best_mae = float("inf")
         best_cfg: dict[str, Any] = dict(self.PARAM_GRID[0])
+        base_kwargs: dict[str, Any] = {
+            "objective": objective,
+            "random_state": self.seed,
+            "n_jobs": 1,
+            "verbose": -1,
+            "subsample": 0.85,
+            "colsample_bytree": 0.85,
+        }
+        if alpha is not None:
+            base_kwargs["alpha"] = alpha
+
         for cfg in self.PARAM_GRID:
-            reg = lgb.LGBMRegressor(
-                objective="regression",
-                random_state=self.seed,
-                n_jobs=1,
-                verbose=-1,
-                subsample=0.85,
-                colsample_bytree=0.85,
-                **cfg,
-            )
+            reg = lgb.LGBMRegressor(**base_kwargs, **cfg)
             reg.fit(x_itr_scaled, y_itr)
             preds_val = reg.predict(x_ival_scaled)
             val_mae = float(np.mean(np.abs(y_ival - preds_val)))
@@ -203,7 +215,7 @@ class LightGBMDirectForecaster:
                 best_mae = val_mae
                 best_cfg = dict(cfg)
 
-        # Refit final scaler and model strictly on outer `train_df`
+        # Refit final scaler strictly on outer `train_df`
         full_origins = self._select_training_origins(self.min_history, n_train)
         x_full, y_full, _ = build_direct_horizon_matrix(
             df, self.horizon, full_origins, include_targets=True, ds_col=ds_col, y_col=y_col
@@ -212,8 +224,25 @@ class LightGBMDirectForecaster:
         self.scaler_ = StandardScaler()
         x_full_scaled = self.scaler_.fit_transform(x_full.to_numpy(dtype=np.float64))
         self.scaler_fit_max_ds_ = df[ds_col].iloc[-1]
-
         self.best_params_ = best_cfg
+
+        forecast_origin = np.array([n_train - 1], dtype=np.int64)
+        x_test, _, _ = build_direct_horizon_matrix(
+            df, self.horizon, forecast_origin, include_targets=False, ds_col=ds_col, y_col=y_col
+        )
+        x_test_scaled = self.scaler_.transform(x_test.to_numpy(dtype=np.float64))
+        return x_full_scaled, y_full, x_test_scaled, best_cfg, best_mae
+
+    def fit_and_predict(
+        self,
+        train_df: pd.DataFrame,
+        ds_col: str = "ds",
+        y_col: str = "y",
+    ) -> ForecastOutput:
+        """Tune via inner chronological split inside `train_df`, refit, and predict."""
+        x_full_scaled, y_full, x_test_scaled, best_cfg, best_mae = self._tune_and_prepare(
+            train_df=train_df, objective="regression", ds_col=ds_col, y_col=y_col
+        )
         self.model_ = lgb.LGBMRegressor(
             objective="regression",
             random_state=self.seed,
@@ -224,13 +253,6 @@ class LightGBMDirectForecaster:
             **best_cfg,
         )
         self.model_.fit(x_full_scaled, y_full)
-
-        # Predict strictly from the last observed training row (`n_train - 1`)
-        forecast_origin = np.array([n_train - 1], dtype=np.int64)
-        x_test, _, _ = build_direct_horizon_matrix(
-            df, self.horizon, forecast_origin, include_targets=False, ds_col=ds_col, y_col=y_col
-        )
-        x_test_scaled = self.scaler_.transform(x_test.to_numpy(dtype=np.float64))
         y_pred = self.model_.predict(x_test_scaled).astype(np.float64)
 
         return ForecastOutput(
@@ -239,7 +261,7 @@ class LightGBMDirectForecaster:
             metadata={
                 "best_params": best_cfg,
                 "inner_val_mae": best_mae,
-                "n_train_rows": int(len(x_full)),
+                "n_train_rows": int(len(x_full_scaled)),
                 "scaler_fit_max_ds": str(self.scaler_fit_max_ds_),
             },
         )
@@ -251,71 +273,9 @@ class LightGBMDirectForecaster:
         y_col: str = "y",
     ) -> ForecastOutput:
         """Fit train-only LightGBM quantile models (0.10, 0.50, 0.90) for 80% intervals."""
-        df = train_df.reset_index(drop=True)
-        n_train = len(df)
-        val_len = min(self.inner_val_hours, max(self.horizon + 24, n_train // 6))
-        split_idx = n_train - val_len
-        if split_idx - self.min_history < self.horizon + 24:
-            raise ValueError("Training window too short for inner chronological validation split.")
-
-        # Select hyperparameters strictly on inner chronological split using q=0.50 pinball loss
-        inner_train_df = df.iloc[:split_idx].reset_index(drop=True)
-        inner_train_origins = self._select_training_origins(self.min_history, len(inner_train_df))
-        x_itr, y_itr, _ = build_direct_horizon_matrix(
-            inner_train_df, self.horizon, inner_train_origins, include_targets=True,
-            ds_col=ds_col, y_col=y_col,
+        x_full_scaled, y_full, x_test_scaled, best_cfg, best_mae = self._tune_and_prepare(
+            train_df=train_df, objective="quantile", alpha=0.5, ds_col=ds_col, y_col=y_col
         )
-        inner_val_origins = np.arange(
-            split_idx, n_train - self.horizon, max(self.horizon, 24), dtype=np.int64
-        )
-        if len(inner_val_origins) == 0:
-            inner_val_origins = np.array([split_idx], dtype=np.int64)
-        x_ival, y_ival, _ = build_direct_horizon_matrix(
-            df, self.horizon, inner_val_origins, include_targets=True, ds_col=ds_col, y_col=y_col
-        )
-
-        inner_scaler = StandardScaler()
-        x_itr_scaled = inner_scaler.fit_transform(x_itr.to_numpy(dtype=np.float64))
-        x_ival_scaled = inner_scaler.transform(x_ival.to_numpy(dtype=np.float64))
-
-        best_mae = float("inf")
-        best_cfg: dict[str, Any] = dict(self.PARAM_GRID[0])
-        for cfg in self.PARAM_GRID:
-            reg = lgb.LGBMRegressor(
-                objective="quantile",
-                alpha=0.5,
-                random_state=self.seed,
-                n_jobs=1,
-                verbose=-1,
-                subsample=0.85,
-                colsample_bytree=0.85,
-                **cfg,
-            )
-            reg.fit(x_itr_scaled, y_itr)
-            val_mae = float(np.mean(np.abs(y_ival - reg.predict(x_ival_scaled))))
-            if val_mae < best_mae:
-                best_mae = val_mae
-                best_cfg = dict(cfg)
-
-        full_origins = self._select_training_origins(self.min_history, n_train)
-        x_full, y_full, _ = build_direct_horizon_matrix(
-            df, self.horizon, full_origins, include_targets=True, ds_col=ds_col, y_col=y_col
-        )
-        self.feature_names_ = list(x_full.columns)
-        self.scaler_ = StandardScaler()
-        x_full_scaled = self.scaler_.fit_transform(x_full.to_numpy(dtype=np.float64))
-        self.scaler_fit_max_ds_ = df[ds_col].iloc[-1]
-        self.best_params_ = best_cfg
-
-        x_test, _, _ = build_direct_horizon_matrix(
-            df,
-            self.horizon,
-            np.array([n_train - 1], dtype=np.int64),
-            include_targets=False,
-            ds_col=ds_col,
-            y_col=y_col,
-        )
-        x_test_scaled = self.scaler_.transform(x_test.to_numpy(dtype=np.float64))
 
         q_preds: dict[float, np.ndarray] = {}
         for q in (0.10, 0.50, 0.90):
@@ -337,7 +297,12 @@ class LightGBMDirectForecaster:
         return ForecastOutput(
             model_name="lightgbm_quantile",
             y_pred=stacked[1],
-            metadata={"best_params": best_cfg, "scaler_fit_max_ds": str(self.scaler_fit_max_ds_)},
+            metadata={
+                "best_params": best_cfg,
+                "inner_val_mae": best_mae,
+                "n_train_rows": int(len(x_full_scaled)),
+                "scaler_fit_max_ds": str(self.scaler_fit_max_ds_),
+            },
             y_lo_80=stacked[0],
             y_hi_80=stacked[2],
         )
